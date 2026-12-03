@@ -42,6 +42,8 @@ document.addEventListener('DOMContentLoaded', () => {
         tabPaddocksCount: document.getElementById('tab-paddocks-count'),
 
         // Header Metrics
+        gpuStatusChip: document.getElementById('gpu-status-chip'),
+        gpuText: document.getElementById('gpu-text'),
         headerCount: document.getElementById('header-paddocks-count'),
         headerArea: document.getElementById('header-paddocks-area'),
         btnExportGeojson: document.getElementById('btn-export-geojson'),
@@ -276,6 +278,33 @@ document.addEventListener('DOMContentLoaded', () => {
         dom.tabRoiBtn.classList.remove('active');
         dom.tabPaddocksContent.classList.add('active');
         dom.tabRoiContent.classList.remove('active');
+    });
+
+    // =========================================================================
+    // Status do Hardware / Modelo (Backend /api/health)
+    // =========================================================================
+    async function fetchSystemHealth() {
+        try {
+            const res = await fetch('/api/health');
+            if (!res.ok) return;
+            const data = await res.json();
+            if (dom.gpuText) {
+                const label = data.hardware_label || `${data.gpu_name || data.device || 'CPU'} • ${data.model_label || data.model || 'ViT-H HQ'}`;
+                dom.gpuText.innerText = label;
+            }
+            if (dom.gpuStatusChip && data.vram_gb) {
+                dom.gpuStatusChip.title = `${data.gpu_name} (${data.vram_gb} GB VRAM) • Device: ${data.device}`;
+            }
+        } catch (err) {
+            console.error("Error fetching system health:", err);
+            if (dom.gpuText) {
+                dom.gpuText.innerText = 'Backend Offline';
+            }
+        }
+    }
+    fetchSystemHealth();
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) fetchSystemHealth();
     });
 
     // =========================================================================

@@ -10,6 +10,10 @@ import zipfile
 import tempfile
 import rasterio
 from rasterio.warp import transform_bounds
+try:
+    import torch
+except ImportError:
+    torch = None
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -69,12 +73,54 @@ class UpdatePaddockRequest(BaseModel):
     points: Optional[list] = []
 
 
+def _get_hardware_status():
+    device_str = str(engine.sam.device) if engine.sam and getattr(engine.sam, "device", None) else "cpu"
+    model_map = {
+        "vit_h": "ViT-H HQ",
+        "vit_l": "ViT-L HQ",
+        "vit_b": "ViT-B HQ",
+        "vit_tiny": "ViT-Tiny HQ",
+    }
+    model_type = getattr(engine, "model_type", "vit_h")
+    model_label = model_map.get(model_type, f"{model_type.upper()} HQ")
+
+    gpu_name = None
+    vram_gb = None
+    if torch is not None and device_str.startswith("cuda") and torch.cuda.is_available():
+        try:
+            dev_idx = torch.cuda.current_device()
+            if ":" in device_str:
+                dev_idx = int(device_str.split(":")[1])
+            gpu_name = torch.cuda.get_device_name(dev_idx)
+            vram_gb = round(torch.cuda.get_device_properties(dev_idx).total_memory / (1024 ** 3), 1)
+        except Exception:
+            gpu_name = "NVIDIA CUDA GPU"
+
+    if gpu_name:
+        hardware_label = f"{gpu_name} • {model_label}"
+    else:
+        hardware_label = f"CPU • {model_label}"
+
+    return {
+        "device": device_str,
+        "gpu_name": gpu_name or "CPU",
+        "vram_gb": vram_gb,
+        "model_label": model_label,
+        "hardware_label": hardware_label,
+    }
+
+
 @app.get("/api/health")
 def health_check():
+    hw = _get_hardware_status()
     return {
         "status": "online",
-        "model": "HQ-SAM ViT-H",
-        "device": engine.sam.device if engine.sam else "unknown",
+        "model": f"HQ-SAM {hw['model_label'].replace(' HQ', '')}",
+        "model_label": hw["model_label"],
+        "device": hw["device"],
+        "gpu_name": hw["gpu_name"],
+        "vram_gb": hw["vram_gb"],
+        "hardware_label": hw["hardware_label"],
         "has_active_roi": engine.image_path is not None,
         "active_roi_id": engine.active_roi_id,
         "active_roi_name": engine.active_roi_name,

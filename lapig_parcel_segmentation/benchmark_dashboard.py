@@ -229,6 +229,9 @@ def generate_dashboard_html(records, output_html_path="results/dashboard_benchma
     max_temp = max((r['gpu_temp_max'] for r in records), default=0)
     avg_temp = round(sum(r['gpu_temp_max'] for r in records) / total_props, 1) if total_props else 0
     avg_total_sec = round(sum(r['total_sec'] for r in records) / total_props, 1) if total_props else 0
+    primary_device = next((r['device'] for r in records if r.get('device')), 'NVIDIA GPU')
+    primary_vram_gb = next((r['total_vram_gb'] for r in records if r.get('total_vram_gb')), 0.0)
+    device_badge_text = f"{primary_device} ({primary_vram_gb:.0f} GB)" if primary_vram_gb else primary_device
 
     html_content = f"""<!DOCTYPE html>
 <html lang="en">
@@ -693,7 +696,7 @@ def generate_dashboard_html(records, output_html_path="results/dashboard_benchma
             </div>
         </div>
         <div class="header-meta">
-            <span class="badge highlight"><i data-lucide="zap" style="width: 14px; height: 14px;"></i> RTX 2080 Ti (11 GB)</span>
+            <span class="badge highlight"><i data-lucide="zap" style="width: 14px; height: 14px;"></i> {device_badge_text}</span>
             <span class="badge"><i data-lucide="layers" style="width: 14px; height: 14px;"></i> {total_props} Monitored Properties</span>
             <span class="badge"><i data-lucide="shield-check" style="width: 14px; height: 14px;"></i> Zero VRAM Leak Validated</span>
         </div>
@@ -855,7 +858,7 @@ def generate_dashboard_html(records, output_html_path="results/dashboard_benchma
                             <i data-lucide="zap" style="color: var(--neon-amber);"></i>
                             Maximum Temperature vs. Processing Duration
                         </div>
-                        <div class="chart-desc">RTX 2080 Ti thermal behavior under continuous computational stress</div>
+                        <div class="chart-desc">{primary_device} thermal behavior under continuous computational stress</div>
                     </div>
                 </div>
                 <div id="chart-temp-time" class="chart-plot"></div>
