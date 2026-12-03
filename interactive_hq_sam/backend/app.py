@@ -286,7 +286,7 @@ async def upload_roi(file: UploadFile = File(...)):
         engine._generate_overlay_png(tif_path, engine.overlay_png_path)
 
         if engine.sam is not None:
-            engine.set_progress(92, "Computing embeddings on GPU...", "Processing image tensors on ViT-H (RTX 2080 Ti)...")
+            engine.set_progress(92, "Computing embeddings on GPU...", "Processing image tensors on ViT-H...")
             engine.sam.set_image(tif_path)
 
         engine.set_progress(100, "Completed!", "Vector boundary and Sentinel-2 imagery successfully loaded!", status="done")

@@ -38,6 +38,10 @@ except ImportError:
 import math
 import concurrent.futures
 import requests
+try:
+    import scipy.ndimage as ndi
+except ImportError:
+    ndi = None
 
 # Integration with official LAPIG s2_mosaic module
 try:
@@ -251,6 +255,179 @@ class HQSamEngine:
                     })
         return presets
 
+    @staticmethod
+    def _estimate_utm_crs(lon, lat):
+        """Returns metric UTM EPSG string for a WGS84 coordinate."""
+        zone = int((lon + 180.0) / 6.0) + 1
+        epsg = (32700 + zone) if lat < 0 else (32600 + zone)
+        return f"EPSG:{epsg}"
+
+    @staticmethod
+    def _sanitize_2d_feature(feature):
+        """Ensures a GeoJSON Feature geometry is 2D."""
+        geom = shape(feature["geometry"])
+        geom_2d = shp_transform(lambda x, y, *args: (x, y), geom)
+        if not geom_2d.is_valid:
+            geom_2d = geom_2d.buffer(0)
+        out = dict(feature)
+        out["geometry"] = mapping(geom_2d)
+        return out
+
+    def _resolve_car_geometry(self, car_id, gpkg_path="car_goias_area_imovel_epsg4674_hottest.gpkg"):
+        """
+        Resolves CAR property boundary (2D WGS84 GeoJSON Feature) and municipality name.
+        Checks: 1) local GPKG, 2) local cache, 3) Google Earth Engine CAR assets.
+        """
+        # 1. Local GPKG
+        if os.path.exists(gpkg_path) and gpd is not None:
+            try:
+                gdf = gpd.read_file(gpkg_path)
+                match = gdf[gdf['cod_imovel'] == car_id]
+                if not match.empty:
+                    mun = str(match.iloc[0].get('municipio', 'Goiás'))
+                    feat = json.loads(match.to_crs("EPSG:4326").to_json())['features'][0]
+                    return self._sanitize_2d_feature(feat), mun
+            except Exception as e:
+                print(f"Notice searching CAR in GPKG: {e}")
+
+        # 2. Local cache
+        cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cache")
+        car_cache = os.path.join(cache_dir, f"car_{car_id}.geojson")
+        if os.path.exists(car_cache):
+            try:
+                with open(car_cache, "r", encoding="utf-8") as f:
+                    cached = json.load(f)
+                mun = str(cached.get("properties", {}).get("municipio", "CAR"))
+                return self._sanitize_2d_feature(cached), mun
+            except Exception:
+                pass
+
+        # 3. Google Earth Engine CAR assets fallback
+        if ee is not None and initialize_earth_engine is not None:
+            try:
+                initialize_earth_engine(project='ee-vieiramesquita')
+                from lapig_parcel_segmentation.roi_resolver import DEFAULT_CAR_ASSETS
+                prefix = car_id.split("-")[0].upper() if "-" in car_id else ""
+                ordered_assets = sorted(
+                    DEFAULT_CAR_ASSETS,
+                    key=lambda a: (0 if prefix and a.endswith(f"CAR_{prefix}") else 1)
+                )
+                for asset_path in ordered_assets:
+                    try:
+                        fc = ee.FeatureCollection(asset_path).filter(ee.Filter.eq('cod_imovel', car_id))
+                        info = fc.limit(1).getInfo()
+                        feats = info.get("features", []) if info else []
+                        if feats:
+                            feat = self._sanitize_2d_feature(feats[0])
+                            mun = str(feat.get("properties", {}).get("municipio", "CAR"))
+                            os.makedirs(cache_dir, exist_ok=True)
+                            with open(car_cache, "w", encoding="utf-8") as f:
+                                json.dump(feat, f, ensure_ascii=False)
+                            return feat, mun
+                    except Exception:
+                        continue
+            except Exception as e:
+                print(f"Notice searching CAR in GEE: {e}")
+
+        return None, None
+
+    def _get_car_polygon_wgs84(self):
+        """Returns the active CAR boundary as a valid Shapely geometry in EPSG:4326, or None."""
+        if not self.car_geojson or not self.car_geojson.get("geometry"):
+            return None
+        try:
+            g = shape(self.car_geojson["geometry"])
+            if not g.is_valid:
+                g = g.buffer(0)
+            return g if not g.is_empty else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _clip_by_boundary(poly, boundary_geom, ref_pts=None):
+        """Clips a polygon strictly to boundary_geom, keeping the relevant polygon part."""
+        if boundary_geom is None or poly is None or poly.is_empty:
+            return poly
+        if not poly.intersects(boundary_geom):
+            return Polygon()
+        clipped = poly.intersection(boundary_geom)
+        if clipped.is_empty:
+            return Polygon()
+        if clipped.geom_type == "GeometryCollection":
+            parts = [g for g in clipped.geoms if isinstance(g, (Polygon, MultiPolygon)) and g.area > 0]
+            if not parts:
+                return Polygon()
+            clipped = unary_union(parts)
+        if isinstance(clipped, MultiPolygon):
+            parts = [p for p in clipped.geoms if p.area > 0]
+            if not parts:
+                return Polygon()
+            if ref_pts:
+                best = max(
+                    parts,
+                    key=lambda p: (
+                        sum(1 for pt in ref_pts if p.contains(pt) or p.touches(pt)),
+                        p.area
+                    )
+                )
+                return best
+            return max(parts, key=lambda p: p.area)
+        return clipped if isinstance(clipped, Polygon) else Polygon()
+
+    @staticmethod
+    def _smooth_and_rectify_polygon(poly_utm, straight_tol=14.0):
+        """
+        Real-time cadastral smoothing in projected meters (UTM):
+        1. Eliminates internal holes/enclaves.
+        2. Simplifies 10m Sentinel-2 pixel staircases into post-to-post straight fences.
+        3. Prunes near-collinear vertices along fence lines.
+        """
+        if poly_utm is None or poly_utm.is_empty:
+            return poly_utm
+        if isinstance(poly_utm, MultiPolygon):
+            poly_utm = max(poly_utm.geoms, key=lambda g: g.area)
+        if not isinstance(poly_utm, Polygon):
+            return poly_utm
+
+        clean = Polygon(poly_utm.exterior)
+        if not clean.is_valid:
+            clean = clean.buffer(0)
+            if isinstance(clean, MultiPolygon):
+                clean = max(clean.geoms, key=lambda g: g.area)
+            clean = Polygon(clean.exterior)
+
+        # Douglas-Peucker simplification calibrated for 10m Sentinel-2 pixels
+        tol = max(4.0, straight_tol * 0.75)
+        simplified = clean.simplify(tol, preserve_topology=True)
+        if simplified.is_empty or simplified.area <= 0:
+            return clean
+
+        # Prune near-collinear vertices along straight fence stretches
+        coords = list(simplified.exterior.coords)
+        if len(coords) > 5:
+            pruned = [coords[0]]
+            for i in range(1, len(coords) - 1):
+                p_prev = np.array(pruned[-1][:2], dtype=float)
+                p_curr = np.array(coords[i][:2], dtype=float)
+                p_next = np.array(coords[i + 1][:2], dtype=float)
+                seg_vec = p_next - p_prev
+                seg_len = np.linalg.norm(seg_vec)
+                if seg_len > 1e-6:
+                    # Perpendicular distance from p_curr to chord (p_prev, p_next)
+                    perp_dist = abs(np.cross(seg_vec, p_curr - p_prev)) / seg_len
+                    if perp_dist < (straight_tol * 0.45):
+                        continue
+                pruned.append(coords[i])
+            pruned.append(coords[0])
+            if len(pruned) >= 4:
+                cand = Polygon(pruned)
+                if not cand.is_valid:
+                    cand = cand.buffer(0)
+                if isinstance(cand, Polygon) and cand.is_valid and cand.area > 0:
+                    simplified = cand
+
+        return simplified
+
     def _generate_overlay_png(self, tif_path, output_png_path):
         """Generates a normalized PNG (RGBA or RGB) for Leaflet map overlay."""
         with rasterio.open(tif_path) as src:
@@ -371,17 +548,10 @@ class HQSamEngine:
         self.overlay_png_path = os.path.join(cache_dir, f"overlay_{preset_id}.png")
         self._generate_overlay_png(s2_tif, self.overlay_png_path)
 
-        # Retrieve CAR geometry
-        self.car_geojson = None
-        if os.path.exists(gpkg_path) and gpd is not None:
-            try:
-                gdf = gpd.read_file(gpkg_path)
-                match = gdf[gdf['cod_imovel'] == preset_id]
-                if not match.empty:
-                    self.active_roi_name = str(match.iloc[0].get('municipio', 'Goiás'))
-                    self.car_geojson = json.loads(match.to_crs("EPSG:4326").to_json())['features'][0]
-            except Exception as e:
-                print(f"Notice searching CAR in GPKG: {e}")
+        # Retrieve CAR geometry (local GPKG, cache, or GEE CAR assets)
+        self.car_geojson, mun = self._resolve_car_geometry(preset_id, gpkg_path=gpkg_path)
+        if mun:
+            self.active_roi_name = mun
 
         # Load image into HQ-SAM image encoder
         if self.sam is not None:
@@ -469,7 +639,7 @@ class HQSamEngine:
         self._generate_overlay_png(tif_path, self.overlay_png_path)
 
         if self.sam is not None:
-            self.set_progress(92, "Computing embeddings on GPU...", "Processing tensors on ViT-H (RTX 2080 Ti)...")
+            self.set_progress(92, "Computing embeddings on GPU...", "Processing tensors on ViT-H...")
             print("Embedding Sentinel-2 in HQ-SAM encoder...")
             self.sam.set_image(tif_path)
             print("Sentinel-2 ready for prompt-based interactive segmentation!")
@@ -486,82 +656,81 @@ class HQSamEngine:
         }
 
     def load_car_id(self, car_id, gpkg_path="car_goias_area_imovel_epsg4674_hottest.gpkg"):
-        """Searches property by CAR code and loads the corresponding Sentinel-2 imagery."""
-        self.set_progress(10, "Searching property in CAR...", f"Searching code {car_id[:16]}... in vector database")
-        if os.path.exists(gpkg_path) and gpd is not None:
-            gdf = gpd.read_file(gpkg_path)
-            match = gdf[gdf['cod_imovel'] == car_id]
-            if not match.empty:
-                match_4326 = match.to_crs("EPSG:4326")
-                bounds = match_4326.total_bounds  # minx, miny, maxx, maxy
-                c_lon = (bounds[0] + bounds[2]) / 2
-                c_lat = (bounds[1] + bounds[3]) / 2
+        """Searches property by CAR code (local GPKG or GEE CAR assets) and loads Sentinel-2 imagery."""
+        self.set_progress(10, "Searching property in CAR...", f"Searching code {car_id[:16]}... in CAR registry")
 
-                # If already processed with multi-temporal Sentinel-2, load directly
-                results_s2 = os.path.join("results", car_id, "s2_ndvi_rgb.tif")
-                if os.path.exists(results_s2):
-                    self.set_progress(20, "Property located in pre-processed database!", "Loading multi-temporal Sentinel-2...")
-                    return self.load_preset(car_id, gpkg_path=gpkg_path)
+        # If already processed with multi-temporal Sentinel-2, load directly
+        results_s2 = os.path.join("results", car_id, "s2_ndvi_rgb.tif")
+        if os.path.exists(results_s2):
+            self.set_progress(20, "Property located in pre-processed database!", "Loading multi-temporal Sentinel-2...")
+            return self.load_preset(car_id, gpkg_path=gpkg_path)
 
-                geom_shp = match_4326.geometry.iloc[0]
+        car_feat, mun = self._resolve_car_geometry(car_id, gpkg_path=gpkg_path)
+        if car_feat is not None:
+            geom_shp = shape(car_feat["geometry"])
+            if not geom_shp.is_valid:
+                geom_shp = geom_shp.buffer(0)
+            bounds = geom_shp.bounds  # minx, miny, maxx, maxy
+            c_lon = (bounds[0] + bounds[2]) / 2
+            c_lat = (bounds[1] + bounds[3]) / 2
 
-                # 15% buffer for external fence context
-                width = bounds[2] - bounds[0]
-                height = bounds[3] - bounds[1]
-                bbox = [
-                    bounds[0] - width * 0.15,
-                    bounds[1] - height * 0.15,
-                    bounds[2] + width * 0.15,
-                    bounds[3] + height * 0.15
-                ]
+            # 15% buffer for external fence context
+            width = bounds[2] - bounds[0]
+            height = bounds[3] - bounds[1]
+            bbox = [
+                bounds[0] - width * 0.15,
+                bounds[1] - height * 0.15,
+                bounds[2] + width * 0.15,
+                bounds[3] + height * 0.15
+            ]
 
-                self.clear_session()
-                roi_id = f"car_s2_{car_id[:16]}"
-                self.active_roi_id = car_id
-                self.active_roi_name = f"{match.iloc[0].get('municipio', 'CAR')} ({car_id[:18]}...)"
-                self.car_geojson = json.loads(match_4326.to_json())['features'][0]
+            self.clear_session()
+            roi_id = f"car_s2_{car_id[:16]}"
+            self.active_roi_id = car_id
+            self.active_roi_name = f"{mun or 'CAR'} ({car_id[:18]}...)"
+            self.car_geojson = car_feat
 
-                cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cache")
-                os.makedirs(cache_dir, exist_ok=True)
-                tif_path = os.path.join(cache_dir, f"{roi_id}.tif")
+            cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            tif_path = os.path.join(cache_dir, f"{roi_id}.tif")
 
-                # Acquire image via s2_mosaic
-                self.acquire_sentinel2_image(
-                    roi_geometry_or_point=geom_shp,
-                    output_tif_path=tif_path,
-                    buffer_m=500,
-                    fallback_bbox=bbox,
-                    year=2024
-                )
+            # Acquire image via s2_mosaic
+            self.acquire_sentinel2_image(
+                roi_geometry_or_point=geom_shp,
+                output_tif_path=tif_path,
+                buffer_m=500,
+                fallback_bbox=bbox,
+                year=2024
+            )
 
-                self.image_path = tif_path
-                with rasterio.open(tif_path) as src:
-                    self.image_crs = str(src.crs)
-                    self.image_bounds_wgs84 = list(transform_bounds(src.crs, "EPSG:4326", *src.bounds))
+            self.image_path = tif_path
+            with rasterio.open(tif_path) as src:
+                self.image_crs = str(src.crs)
+                self.image_bounds_wgs84 = list(transform_bounds(src.crs, "EPSG:4326", *src.bounds))
 
-                self.set_progress(88, "Generating spectral overlay...", "Normalizing RGB contrast for map rendering...")
-                self.overlay_png_path = os.path.join(cache_dir, f"overlay_{roi_id}.png")
-                self._generate_overlay_png(tif_path, self.overlay_png_path)
+            self.set_progress(88, "Generating spectral overlay...", "Normalizing RGB contrast for map rendering...")
+            self.overlay_png_path = os.path.join(cache_dir, f"overlay_{roi_id}.png")
+            self._generate_overlay_png(tif_path, self.overlay_png_path)
 
-                if self.sam is not None:
-                    self.set_progress(92, "Computing embeddings on GPU...", "Processing tensors on ViT-H...")
-                    print("Embedding Sentinel-2 in HQ-SAM encoder...")
-                    self.sam.set_image(tif_path)
-                    print("Sentinel-2 loaded into GPU memory!")
+            if self.sam is not None:
+                self.set_progress(92, "Computing embeddings on GPU...", "Processing tensors on ViT-H...")
+                print("Embedding Sentinel-2 in HQ-SAM encoder...")
+                self.sam.set_image(tif_path)
+                print("Sentinel-2 loaded into GPU memory!")
 
-                self.set_progress(100, "Completed!", "CAR property ready for segmentation!", status="done")
+            self.set_progress(100, "Completed!", "CAR property ready for segmentation!", status="done")
 
-                return {
-                    "roi_id": self.active_roi_id,
-                    "roi_name": self.active_roi_name,
-                    "bounds_wgs84": self.image_bounds_wgs84,
-                    "center": [c_lat, c_lon],
-                    "car_geojson": self.car_geojson,
-                    "has_overlay": True
-                }
+            return {
+                "roi_id": self.active_roi_id,
+                "roi_name": self.active_roi_name,
+                "bounds_wgs84": self.image_bounds_wgs84,
+                "center": [c_lat, c_lon],
+                "car_geojson": self.car_geojson,
+                "has_overlay": True
+            }
 
-        self.set_progress(0, "Error locating CAR", f"CAR code {car_id} not found in local database.", status="error")
-        raise ValueError(f"CAR code '{car_id}' not found in local database.")
+        self.set_progress(0, "Error locating CAR", f"CAR code {car_id} not found in local database or GEE CAR assets.", status="error")
+        raise ValueError(f"CAR code '{car_id}' not found in local database or GEE CAR assets.")
 
     def predict_prompts(self, points, multimask=False):
         """
@@ -580,75 +749,101 @@ class HQSamEngine:
         # Save current session points
         self.current_prompt_points = points
 
-        # Execute SAM HQ prediction over Sentinel-2
-        masks, scores, logits = self.sam.predict(
-            point_coords=point_coords,
-            point_labels=point_labels,
-            point_crs="EPSG:4326",
-            multimask_output=multimask,
-            return_results=True
-        )
-
         with rasterio.open(self.image_path) as src:
             src_crs = src.crs
             src_trans = src.transform
 
-        project_to_wgs84 = pyproj.Transformer.from_crs(src_crs, "EPSG:4326", always_xy=True).transform
-        project_to_src = pyproj.Transformer.from_crs("EPSG:4326", src_crs, always_xy=True).transform
-
         pos_points = [p for p in points if int(p.get('label', 1)) == 1]
         neg_points = [p for p in points if int(p.get('label', 1)) == 0]
 
-        src_pos_pts = []
-        for p in pos_points:
-            rx, ry = project_to_src(p['lon'], p['lat'])
-            src_pos_pts.append(Point(rx, ry))
+        ref_lon = pos_points[0]['lon'] if pos_points else points[0]['lon']
+        ref_lat = pos_points[0]['lat'] if pos_points else points[0]['lat']
+        utm_crs = self._estimate_utm_crs(ref_lon, ref_lat)
 
-        src_neg_pts = []
-        for p in neg_points:
-            rx, ry = project_to_src(p['lon'], p['lat'])
-            src_neg_pts.append(Point(rx, ry))
+        project_wgs_to_utm = pyproj.Transformer.from_crs("EPSG:4326", utm_crs, always_xy=True).transform
+        project_utm_to_wgs = pyproj.Transformer.from_crs(utm_crs, "EPSG:4326", always_xy=True).transform
+        project_src_to_utm = pyproj.Transformer.from_crs(src_crs, utm_crs, always_xy=True).transform
 
-        if src_pos_pts:
-            target_pt = src_pos_pts[0]
-        else:
-            rx, ry = project_to_src(points[0]['lon'], points[0]['lat'])
-            target_pt = Point(rx, ry)
+        utm_pos_pts = [Point(*project_wgs_to_utm(p['lon'], p['lat'])) for p in pos_points]
+        utm_neg_pts = [Point(*project_wgs_to_utm(p['lon'], p['lat'])) for p in neg_points]
+        target_pt_utm = utm_pos_pts[0] if utm_pos_pts else Point(*project_wgs_to_utm(ref_lon, ref_lat))
 
-        # Prepare union of already saved parcels in raster CRS for real-time overlap prevention
-        saved_src_union = None
+        # Active CAR property boundary in UTM (strictly limits selection to property)
+        car_poly_wgs = self._get_car_polygon_wgs84()
+        car_poly_utm = shp_transform(project_wgs_to_utm, car_poly_wgs) if car_poly_wgs is not None else None
+        if car_poly_utm is not None and not car_poly_utm.is_valid:
+            car_poly_utm = car_poly_utm.buffer(0)
+
+        if car_poly_utm is not None and utm_pos_pts:
+            # Reject before SAM inference if all positive prompt points fall outside the CAR boundary
+            if not any(car_poly_utm.buffer(15.0).contains(pt) for pt in utm_pos_pts):
+                self.last_candidate_masks = []
+                return []
+
+        # Guard against points outside the loaded Sentinel-2 image bounds
+        if self.image_bounds_wgs84:
+            b = self.image_bounds_wgs84
+            in_bounds_pts = [p for p in points if b[0] <= p['lon'] <= b[2] and b[1] <= p['lat'] <= b[3]]
+            if not in_bounds_pts:
+                self.last_candidate_masks = []
+                return []
+
+        # Execute SAM HQ prediction over Sentinel-2
+        try:
+            masks, scores, logits = self.sam.predict(
+                point_coords=point_coords,
+                point_labels=point_labels,
+                point_crs="EPSG:4326",
+                multimask_output=multimask,
+                return_results=True
+            )
+        except IndexError:
+            self.last_candidate_masks = []
+            return []
+
+        # Prepare union of already saved parcels in UTM for real-time overlap prevention
+        saved_utm_union = None
         if self.saved_paddocks:
-            saved_src_geoms = []
+            saved_utm_geoms = []
             for sp in self.saved_paddocks:
                 if sp.get('geojson'):
                     try:
                         g_wgs = shape(sp['geojson'])
-                        g_src = shp_transform(project_to_src, g_wgs)
-                        if g_src.is_valid and not g_src.is_empty:
-                            saved_src_geoms.append(g_src)
+                        g_utm = shp_transform(project_wgs_to_utm, g_wgs)
+                        if g_utm.is_valid and not g_utm.is_empty:
+                            saved_utm_geoms.append(g_utm)
                     except Exception:
                         pass
-            if saved_src_geoms:
-                saved_src_union = unary_union(saved_src_geoms)
+            if saved_utm_geoms:
+                saved_utm_union = unary_union(saved_utm_geoms)
 
         results = []
         for i in range(len(masks)):
             m = masks[i]
             score = float(scores[i])
 
-            # Vectorize binary mask
-            polys = []
-            for geom, val in shapes(m.astype(np.uint8), transform=src_trans):
+            # Light 3x3 median denoising to remove isolated 1-pixel teeth before vectorization
+            mask_bin = m.astype(np.uint8)
+            if ndi is not None:
+                mask_bin = ndi.median_filter(mask_bin, size=3)
+                if not np.any(mask_bin):
+                    mask_bin = m.astype(np.uint8)
+
+            # Vectorize binary mask and project to metric UTM
+            polys_utm = []
+            for geom, val in shapes(mask_bin, transform=src_trans):
                 if val == 1:
                     s = shape(geom)
+                    if not s.is_valid:
+                        s = s.buffer(0)
                     if s.is_valid and s.area > 0:
-                        polys.append(s)
-                    elif not s.is_valid:
-                        s_fixed = s.buffer(0)
-                        if s_fixed.area > 0:
-                            polys.append(s_fixed)
+                        s_utm = shp_transform(project_src_to_utm, s)
+                        if not s_utm.is_valid:
+                            s_utm = s_utm.buffer(0)
+                        if s_utm.area > 0:
+                            polys_utm.append(s_utm)
 
-            if not polys:
+            if not polys_utm:
                 continue
 
             # Select polygon enclosing highest number of sampled positive points
@@ -656,9 +851,9 @@ class HQSamEngine:
             max_contained = -1
             min_dist = float('inf')
 
-            for p in polys:
-                contained = sum(1 for pt in src_pos_pts if p.contains(pt) or p.touches(pt))
-                dist = p.distance(target_pt)
+            for p in polys_utm:
+                contained = sum(1 for pt in utm_pos_pts if p.contains(pt) or p.touches(pt))
+                dist = p.distance(target_pt_utm)
 
                 if contained > max_contained:
                     max_contained = contained
@@ -668,73 +863,64 @@ class HQSamEngine:
                     min_dist = dist
                     best_poly = p
 
-            selected_poly = best_poly or polys[0]
+            selected_poly = best_poly or polys_utm[0]
 
             # If MultiPolygon, select component with most positive points or closest
             if isinstance(selected_poly, MultiPolygon):
                 parts = list(selected_poly.geoms)
-                best_part = None
-                max_part_pts = -1
-                min_part_dist = float('inf')
-                for part in parts:
-                    pts_in_part = sum(1 for pt in src_pos_pts if part.contains(pt) or part.touches(pt))
-                    dist = part.distance(target_pt)
-                    if pts_in_part > max_part_pts:
-                        max_part_pts = pts_in_part
-                        min_part_dist = dist
-                        best_part = part
-                    elif pts_in_part == max_part_pts and dist < min_part_dist:
-                        min_part_dist = dist
-                        best_part = part
-                selected_poly = best_part or parts[0]
+                selected_poly = max(
+                    parts,
+                    key=lambda part: (
+                        sum(1 for pt in utm_pos_pts if part.contains(pt) or part.touches(pt)),
+                        -part.distance(target_pt_utm)
+                    )
+                )
 
-            # 1. Perpendicular Bisector Cut (Eq. 1 in scientific paper)
-            # When negative point exists, trace normal hyperplane at midpoint and retain positive half-plane
-            if src_neg_pts and src_pos_pts:
-                for neg_pt in src_neg_pts:
+            # 1. Real-Time Cadastral Smoothing & Post-to-Post Fence Rectification (in meters)
+            selected_poly = self._smooth_and_rectify_polygon(selected_poly, straight_tol=14.0)
+
+            # 2. Perpendicular Bisector Cut (Eq. 1 in scientific paper)
+            if utm_neg_pts and utm_pos_pts:
+                for neg_pt in utm_neg_pts:
                     if selected_poly.contains(neg_pt) or selected_poly.distance(neg_pt) < 15.0:
-                        closest_pos = min(src_pos_pts, key=lambda pt: pt.distance(neg_pt))
+                        closest_pos = min(utm_pos_pts, key=lambda pt: pt.distance(neg_pt))
                         selected_poly = self._clip_polygon_by_bisector(selected_poly, closest_pos, neg_pt)
 
-            # 2. Real-Time Zero-Overlap Enforcement with Existing Parcels (0% Overlap)
-            if saved_src_union is not None and selected_poly.intersects(saved_src_union):
-                diff = selected_poly.difference(saved_src_union)
+            # 3. Strict CAR Property Boundary Clipping (limits selection to property)
+            if car_poly_utm is not None:
+                selected_poly = self._clip_by_boundary(selected_poly, car_poly_utm, ref_pts=utm_pos_pts)
+                if selected_poly.is_empty or selected_poly.area < 100.0:
+                    continue
+
+            # 4. Real-Time Zero-Overlap Enforcement with Existing Parcels (0% Overlap)
+            if saved_utm_union is not None and selected_poly.intersects(saved_utm_union):
+                diff = selected_poly.difference(saved_utm_union)
                 if not diff.is_empty:
                     if isinstance(diff, MultiPolygon):
-                        best_part = None
-                        max_c = -1
-                        min_d = float('inf')
-                        for part in diff.geoms:
-                            c = sum(1 for pt in src_pos_pts if part.contains(pt) or part.touches(pt))
-                            d = part.distance(target_pt)
-                            if c > max_c:
-                                max_c = c
-                                min_d = d
-                                best_part = part
-                            elif c == max_c and d < min_d:
-                                min_d = d
-                                best_part = part
-                        diff = best_part or diff.geoms[0]
+                        diff = max(
+                            diff.geoms,
+                            key=lambda part: (
+                                sum(1 for pt in utm_pos_pts if part.contains(pt) or part.touches(pt)),
+                                -part.distance(target_pt_utm)
+                            )
+                        )
                     if isinstance(diff, Polygon) and diff.area > 0:
                         selected_poly = Polygon(diff.exterior)
 
-            # Calculate area in hectares
-            area_ha = 0.0
-            if src_crs.is_projected:
-                area_ha = round(selected_poly.area / 10000.0, 2)
-            else:
-                area_ha = self._calc_area_ha(selected_poly, is_wgs84=True)
+            if selected_poly.is_empty or selected_poly.area < 100.0:
+                continue
 
-            # Convert to WGS84 GeoJSON
-            poly_wgs84 = shp_transform(project_to_wgs84, selected_poly)
-            # Light simplification preserving topology
-            poly_wgs84_simplified = poly_wgs84.simplify(0.00002, preserve_topology=True)
+            # Calculate exact area in hectares in metric UTM
+            area_ha = round(selected_poly.area / 10000.0, 2)
+
+            # Convert smoothed & clipped polygon back to WGS84 GeoJSON
+            poly_wgs84 = shp_transform(project_utm_to_wgs, selected_poly)
 
             results.append({
                 "mask_index": i,
                 "confidence_score": round(score * 100, 2),
                 "area_ha": area_ha,
-                "geojson": mapping(poly_wgs84_simplified)
+                "geojson": mapping(poly_wgs84)
             })
 
         # Sort descending by confidence score
@@ -803,6 +989,11 @@ class HQSamEngine:
         if not poly_shp.is_valid:
             poly_shp = poly_shp.buffer(0)
 
+        # Enforce CAR property boundary if active
+        car_poly_wgs = self._get_car_polygon_wgs84()
+        if car_poly_wgs is not None:
+            poly_shp = self._clip_by_boundary(poly_shp, car_poly_wgs)
+
         # Rigorous mutual overlap prevention
         if prevent_overlap and self.saved_paddocks:
             saved_geoms = []
@@ -854,6 +1045,11 @@ class HQSamEngine:
                     if not poly_shp.is_valid:
                         poly_shp = poly_shp.buffer(0)
 
+                    # Enforce CAR property boundary if active
+                    car_poly_wgs = self._get_car_polygon_wgs84()
+                    if car_poly_wgs is not None:
+                        poly_shp = self._clip_by_boundary(poly_shp, car_poly_wgs)
+
                     # Subtract other parcels (excluding itself)
                     other_geoms = [shape(sp['geojson']) for sp in self.saved_paddocks if sp['id'] != paddock_id and sp.get('geojson')]
                     if other_geoms:
@@ -880,11 +1076,23 @@ class HQSamEngine:
         if not self.saved_paddocks:
             return {"status": "no_paddocks", "count": 0, "paddocks": []}
 
+        car_poly_wgs = self._get_car_polygon_wgs84()
+
         if len(self.saved_paddocks) == 1:
             p = shape(self.saved_paddocks[0]['geojson'])
-            p_clean = p.buffer(0).simplify(0.00003, preserve_topology=True)
+            if not p.is_valid:
+                p = p.buffer(0)
+            c = p.centroid
+            utm_crs = self._estimate_utm_crs(c.x, c.y)
+            to_utm = pyproj.Transformer.from_crs("EPSG:4326", utm_crs, always_xy=True).transform
+            to_wgs = pyproj.Transformer.from_crs(utm_crs, "EPSG:4326", always_xy=True).transform
+            p_utm = self._smooth_and_rectify_polygon(shp_transform(to_utm, p), straight_tol=straight_tol)
+            if car_poly_wgs is not None:
+                car_utm = shp_transform(to_utm, car_poly_wgs)
+                p_utm = self._clip_by_boundary(p_utm, car_utm)
+            p_clean = shp_transform(to_wgs, p_utm)
             self.saved_paddocks[0]['geojson'] = mapping(p_clean)
-            self.saved_paddocks[0]['area_ha'] = self._calc_area_ha(p_clean, is_wgs84=True)
+            self.saved_paddocks[0]['area_ha'] = round(p_utm.area / 10000.0, 2)
             return {"status": "success", "count": 1, "paddocks": self.saved_paddocks, "total_area_ha": self.saved_paddocks[0]['area_ha']}
 
         # 1. Load geometries into GeoDataFrame
@@ -948,6 +1156,13 @@ class HQSamEngine:
                     u_poly = max(u_poly.geoms, key=lambda g: g.area)
                 if isinstance(u_poly, Polygon):
                     u_poly = Polygon(u_poly.exterior)
+
+                if car_poly_wgs is not None:
+                    car_utm = gpd.GeoDataFrame([{'geometry': car_poly_wgs}], crs="EPSG:4326").to_crs(utm_crs).geometry.iloc[0]
+                    u_poly = self._clip_by_boundary(u_poly, car_utm)
+
+                if u_poly.is_empty:
+                    continue
 
                 # Convert back to WGS84
                 gdf_single = gpd.GeoDataFrame([{'geometry': u_poly}], crs=utm_crs).to_crs("EPSG:4326")

@@ -381,8 +381,16 @@ document.addEventListener('DOMContentLoaded', () => {
                     dashArray: '6, 6',
                     fillColor: '#f59e0b',
                     fillOpacity: 0.05
-                }
+                },
+                interactive: false
             }).addTo(map);
+            state.carLayer.bringToFront();
+            try {
+                const carBounds = state.carLayer.getBounds();
+                if (carBounds && carBounds.isValid()) {
+                    map.fitBounds(carBounds, { padding: [40, 40], maxZoom: 17 });
+                }
+            } catch (e) {}
         }
 
         if (window.lucide) lucide.createIcons();
@@ -393,7 +401,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const presetId = dom.presetSelector.value;
         if (!presetId) return;
 
-        showLoading("Carregando Sentinel-2 no HQ-SAM...", "Preparando imagem Sentinel-2 NDVI multi-temporal na GPU RTX 2080 Ti...");
+        showLoading("Loading Sentinel-2 into HQ-SAM...", "Preparing multi-temporal Sentinel-2 NDVI composite on GPU...");
         try {
             const res = await fetch('/api/roi/preset', {
                 method: 'POST',
@@ -700,7 +708,16 @@ document.addEventListener('DOMContentLoaded', () => {
                     dom.dockStatusHint.innerText = `Predicted parcel: ${bestMask.area_ha} ha (${bestMask.confidence_score}%). Confirm to commit.`;
                 }
             } else {
-                dom.dockStatusHint.innerText = 'No parcel detected for this prompt point combination. Adjust your clicks.';
+                if (state.candidateLayer) {
+                    map.removeLayer(state.candidateLayer);
+                    state.candidateLayer = null;
+                }
+                state.candidateMask = null;
+                dom.candidateScoreBadge.style.display = 'none';
+                dom.candidateAreaBadge.style.display = 'none';
+                dom.dockStatusHint.innerText = state.activeRoi?.car_geojson
+                    ? 'Point outside CAR property boundary or no valid parcel detected. Click inside the CAR limit.'
+                    : 'No parcel detected for this prompt point combination. Adjust your clicks.';
                 dom.btnConfirmPaddock.disabled = true;
                 dom.btnConfirmPaddock.classList.remove('ready');
             }
