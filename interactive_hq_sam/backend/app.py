@@ -5,9 +5,12 @@ LAPIG - Image Processing and Geoprocessing Laboratory (UFG)
 
 import os
 import io
+import gc
 import json
+import signal
 import zipfile
 import tempfile
+import threading
 import rasterio
 from rasterio.warp import transform_bounds
 try:
@@ -405,6 +408,37 @@ def export_geojson(regularize: bool = True):
         media_type="application/geo+json",
         headers={"Content-Disposition": f"attachment; filename=parcels_hq_sam_{engine.active_roi_id or 'export'}.geojson"}
     )
+
+@app.post("/api/shutdown")
+def shutdown_server():
+    """Releases GPU memory and gracefully terminates the interactive server process."""
+    def _terminate():
+        try:
+            if engine.sam is not None:
+                for attr in ("mask_generator", "predictor", "sam"):
+                    if hasattr(engine.sam, attr):
+                        try:
+                            delattr(engine.sam, attr)
+                        except Exception:
+                            pass
+                engine.sam = None
+            gc.collect()
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
+        except Exception:
+            pass
+        print("\n[ParcelAnything] Session finished by user. GPU memory released. Shutting down server...", flush=True)
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+        except Exception:
+            pass
+        threading.Timer(1.2, lambda: os._exit(0)).start()
+
+    threading.Timer(0.35, _terminate).start()
+    return {"status": "shutting_down", "message": "Server stopping and GPU memory released."}
+
 
 # Mount static frontend files
 frontend_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend")

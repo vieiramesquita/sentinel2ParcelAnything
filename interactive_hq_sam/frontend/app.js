@@ -47,6 +47,9 @@ document.addEventListener('DOMContentLoaded', () => {
         headerCount: document.getElementById('header-paddocks-count'),
         headerArea: document.getElementById('header-paddocks-area'),
         btnExportGeojson: document.getElementById('btn-export-geojson'),
+        btnShutdownApp: document.getElementById('btn-shutdown-app'),
+        shutdownOverlay: document.getElementById('shutdown-overlay'),
+        shutdownDesc: document.getElementById('shutdown-desc'),
 
         // ROI Form Elements
         presetSelector: document.getElementById('preset-selector'),
@@ -1159,4 +1162,41 @@ document.addEventListener('DOMContentLoaded', () => {
         if (state.savedPaddocks.length === 0) return;
         window.location.href = '/api/export/geojson';
     });
+
+    // =========================================================================
+    // Finalizar Tudo (Encerrar Servidor e Liberar GPU)
+    // =========================================================================
+    if (dom.btnShutdownApp) {
+        dom.btnShutdownApp.addEventListener('click', async () => {
+            const count = state.savedPaddocks.length;
+            const msg = count > 0
+                ? `You have ${count} parcel(s) in this session. Make sure you exported your GeoJSON if needed.\n\nFinish everything and stop the ParcelAnything server now?`
+                : 'Finish session, release GPU memory, and stop the ParcelAnything server?';
+
+            if (!confirm(msg)) return;
+
+            dom.btnShutdownApp.disabled = true;
+            dom.btnShutdownApp.innerHTML = '<i data-lucide="loader"></i> <span>Stopping...</span>';
+            if (window.lucide) lucide.createIcons();
+
+            try {
+                await fetch('/api/shutdown', { method: 'POST' });
+            } catch (err) {
+                // Connection may close immediately as server exits
+            }
+
+            if (dom.gpuText) {
+                dom.gpuText.innerText = 'Server Stopped';
+            }
+            if (dom.shutdownOverlay) {
+                dom.shutdownOverlay.style.display = 'flex';
+                if (window.lucide) lucide.createIcons();
+            }
+
+            // Attempt to close tab (works if opened programmatically; otherwise overlay confirms safe exit)
+            setTimeout(() => {
+                window.close();
+            }, 600);
+        });
+    }
 });

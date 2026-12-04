@@ -12,7 +12,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
-    <link rel="stylesheet" href="style.css?v=20261022_1" />
+    <link rel="stylesheet" href="style.css?v=20261203_3" />
 </head>
 <body>
     <div id="app-container">
@@ -45,6 +45,10 @@
                 <button id="btn-export-geojson" class="btn-primary" title="Export Parcels as GeoJSON" disabled>
                     <i data-lucide="download"></i>
                     <span>Export GeoJSON</span>
+                </button>
+                <button id="btn-shutdown-app" class="btn-danger" title="Finish session, release GPU memory, and stop server">
+                    <i data-lucide="power"></i>
+                    <span>Finish &amp; Exit</span>
                 </button>
             </div>
         </header>
@@ -279,12 +283,23 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Shutdown Complete Overlay -->
+                <div id="shutdown-overlay" class="loading-modal" style="display:none;">
+                    <div class="spinner-box shutdown-box">
+                        <div class="shutdown-icon-ring">
+                            <i data-lucide="power" style="width: 30px; height: 30px;"></i>
+                        </div>
+                        <h3>Session Finished</h3>
+                        <p id="shutdown-desc">The ParcelAnything server has been stopped safely and GPU memory was released. You may now close this browser tab.</p>
+                    </div>
+                </div>
             </main>
         </div>
     </div>
 
     <!-- Leaflet JS -->
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="app.js?v=20261203_2"></script>
+    <script src="app.js?v=20261203_3"></script>
 </body>
 </html>
