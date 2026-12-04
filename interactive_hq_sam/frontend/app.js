@@ -47,7 +47,15 @@ document.addEventListener('DOMContentLoaded', () => {
         headerCount: document.getElementById('header-paddocks-count'),
         headerArea: document.getElementById('header-paddocks-area'),
         btnExportGeojson: document.getElementById('btn-export-geojson'),
-        btnShutdownApp: document.getElementById('btn-shutdown-app'),
+        btnFinishSession: document.getElementById('btn-finish-session'),
+        finishModal: document.getElementById('finish-modal'),
+        finishSummaryText: document.getElementById('finish-summary-text'),
+        finishOptionsBox: document.getElementById('finish-options-box'),
+        chkFinishRegularize: document.getElementById('chk-finish-regularize'),
+        chkFinishExport: document.getElementById('chk-finish-export'),
+        btnFinishReset: document.getElementById('btn-finish-reset'),
+        btnFinishCancel: document.getElementById('btn-finish-cancel'),
+        btnStopServer: document.getElementById('btn-stop-server'),
         shutdownOverlay: document.getElementById('shutdown-overlay'),
         shutdownDesc: document.getElementById('shutdown-desc'),
 
@@ -1164,39 +1172,109 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // =========================================================================
-    // Finalizar Tudo (Encerrar Servidor e Liberar GPU)
+    // Finalizar Sessão (Reseta Workspace mantendo a interface aberta; Stop Server opcional)
     // =========================================================================
-    if (dom.btnShutdownApp) {
-        dom.btnShutdownApp.addEventListener('click', async () => {
+    function resetWorkspaceUI() {
+        clearAllPaddocks();
+        if (state.overlayLayer) {
+            map.removeLayer(state.overlayLayer);
+            state.overlayLayer = null;
+        }
+        if (state.carLayer) {
+            map.removeLayer(state.carLayer);
+            state.carLayer = null;
+        }
+        state.activeRoi = null;
+        dom.mapElement.classList.remove('sampling-mode');
+        dom.activeRoiLabel.innerHTML = 'No active property loaded';
+        dom.dockTitleText.innerHTML = '<i data-lucide="crosshair"></i> Parcel Sampling &amp; Refinement';
+        dom.dockStatusHint.innerText = 'Session finished. Select a new property or coordinates from the sidebar to start again.';
+
+        // Volta para a aba 1 (Select Area)
+        dom.tabRoiBtn.classList.add('active');
+        dom.tabPaddocksBtn.classList.remove('active');
+        dom.tabRoiContent.classList.add('active');
+        dom.tabPaddocksContent.classList.remove('active');
+
+        if (window.lucide) lucide.createIcons();
+    }
+
+    if (dom.btnFinishSession && dom.finishModal) {
+        dom.btnFinishSession.addEventListener('click', () => {
             const count = state.savedPaddocks.length;
-            const msg = count > 0
-                ? `You have ${count} parcel(s) in this session. Make sure you exported your GeoJSON if needed.\n\nFinish everything and stop the ParcelAnything server now?`
-                : 'Finish session, release GPU memory, and stop the ParcelAnything server?';
+            const totalHa = state.savedPaddocks.reduce((acc, p) => acc + (p.area_ha || 0), 0).toFixed(2);
+            const roiLabel = state.activeRoi ? (state.activeRoi.roi_name || state.activeRoi.roi_id) : 'No active property';
 
-            if (!confirm(msg)) return;
+            if (count > 0) {
+                dom.finishSummaryText.innerText = `${roiLabel} • ${count} parcel(s) mapped (${totalHa} ha). Finish and reset the workspace to start a new property, or stop the server below.`;
+                dom.finishOptionsBox.style.display = 'flex';
+            } else {
+                dom.finishSummaryText.innerText = `${roiLabel} • No confirmed parcels in this session. Reset the workspace or stop the backend server below.`;
+                dom.finishOptionsBox.style.display = 'none';
+            }
 
-            dom.btnShutdownApp.disabled = true;
-            dom.btnShutdownApp.innerHTML = '<i data-lucide="loader"></i> <span>Stopping...</span>';
+            dom.finishModal.style.display = 'flex';
+            if (window.lucide) lucide.createIcons();
+        });
+
+        dom.btnFinishCancel.addEventListener('click', () => {
+            dom.finishModal.style.display = 'none';
+        });
+
+        dom.btnFinishReset.addEventListener('click', async () => {
+            dom.btnFinishReset.disabled = true;
+            dom.btnFinishReset.innerHTML = '<i data-lucide="loader"></i> <span>Finishing...</span>';
             if (window.lucide) lucide.createIcons();
 
+            try {
+                const count = state.savedPaddocks.length;
+                if (count > 0) {
+                    if (dom.chkFinishRegularize && dom.chkFinishRegularize.checked && count > 1) {
+                        await fetch('/api/paddocks/regularize', { method: 'POST' });
+                    }
+                    if (dom.chkFinishExport && dom.chkFinishExport.checked) {
+                        const res = await fetch('/api/export/geojson?regularize=false');
+                        if (res.ok) {
+                            const blob = await res.blob();
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `parcels_hq_sam_${state.activeRoi?.roi_id || 'export'}.geojson`;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            URL.revokeObjectURL(url);
+                        }
+                    }
+                }
+
+                await fetch('/api/session/reset', { method: 'POST' });
+                resetWorkspaceUI();
+                dom.finishModal.style.display = 'none';
+            } catch (err) {
+                console.error("Error finishing session:", err);
+                alert("Error finishing session: " + err.message);
+            } finally {
+                dom.btnFinishReset.disabled = false;
+                dom.btnFinishReset.innerHTML = '<i data-lucide="rotate-ccw"></i> <span>Finish &amp; Reset Workspace</span>';
+                if (window.lucide) lucide.createIcons();
+            }
+        });
+
+        dom.btnStopServer.addEventListener('click', async () => {
+            if (!confirm('Stop the local ParcelAnything server and release GPU memory?')) return;
+            dom.btnStopServer.disabled = true;
             try {
                 await fetch('/api/shutdown', { method: 'POST' });
             } catch (err) {
                 // Connection may close immediately as server exits
             }
-
-            if (dom.gpuText) {
-                dom.gpuText.innerText = 'Server Stopped';
-            }
+            dom.finishModal.style.display = 'none';
+            if (dom.gpuText) dom.gpuText.innerText = 'Server Stopped';
             if (dom.shutdownOverlay) {
                 dom.shutdownOverlay.style.display = 'flex';
                 if (window.lucide) lucide.createIcons();
             }
-
-            // Attempt to close tab (works if opened programmatically; otherwise overlay confirms safe exit)
-            setTimeout(() => {
-                window.close();
-            }, 600);
         });
     }
 });

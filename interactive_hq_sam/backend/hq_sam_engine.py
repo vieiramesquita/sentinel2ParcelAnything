@@ -1194,11 +1194,19 @@ class HQSamEngine:
         return len(self.saved_paddocks)
 
     def clear_session(self):
-        """Clears active session parcels and temporary scratch data."""
+        """Clears active session parcels, ROI, and cached image embeddings while keeping the model ready."""
         self.saved_paddocks = []
         self.current_prompt_points = []
         self.last_candidate_masks = None
         self.image_path = None
+        self.image_crs = None
+        self.image_bounds_wgs84 = None
         self.active_roi_id = None
+        self.active_roi_name = "None"
         self.overlay_png_path = None
         self.car_geojson = None
+        if self.sam is not None and getattr(self.sam, "predictor", None) is not None:
+            try:
+                self.sam.predictor.reset_image()
+            except Exception:
+                pass

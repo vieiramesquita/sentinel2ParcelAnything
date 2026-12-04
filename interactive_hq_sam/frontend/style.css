@@ -220,6 +220,27 @@ button {
     box-shadow: none;
 }
 
+.btn-finish {
+    background: rgba(56, 189, 248, 0.14);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    font-weight: 600;
+    font-size: 0.82rem;
+    padding: 8px 14px;
+    border-radius: var(--radius-md);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+}
+
+.btn-finish:hover:not(:disabled) {
+    background: linear-gradient(135deg, #0284c7, #0369a1);
+    color: #ffffff;
+    border-color: transparent;
+    transform: translateY(-1px);
+    box-shadow: 0 4px 14px rgba(56, 189, 248, 0.35);
+}
+
 .btn-danger {
     background: rgba(244, 63, 94, 0.14);
     color: #fda4af;
@@ -246,8 +267,54 @@ button {
     cursor: not-allowed;
 }
 
-.shutdown-box {
-    max-width: 440px;
+.shutdown-box,
+.finish-box {
+    max-width: 460px;
+}
+
+.finish-options {
+    text-align: left;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    padding: 12px 14px;
+    margin: 16px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.finish-check {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.84rem;
+    color: var(--text-primary);
+    cursor: pointer;
+}
+
+.finish-check input[type="checkbox"] {
+    accent-color: var(--accent-emerald);
+    width: 16px;
+    height: 16px;
+}
+
+.finish-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 16px;
+}
+
+.finish-actions .btn-primary {
+    justify-content: center;
+}
+
+.finish-secondary-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
 }
 
 .shutdown-icon-ring {

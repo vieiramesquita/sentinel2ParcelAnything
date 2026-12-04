@@ -499,12 +499,12 @@
                 <li><strong>Real-Time Cadastral Smoothing:</strong> Every prompt click applies 3×3 median denoising, projects the candidate mask to local metric UTM, removes internal holes, and runs Douglas-Peucker + near-collinear vertex pruning (<code>straight_tol=14.0</code> m) before returning GeoJSON.</li>
                 <li><strong>Perpendicular Bisector Cut (Eq. 1):</strong> Negative seeds (<code>−</code>) trigger an analytical half-plane cut orthogonal to the segment joining the nearest positive and negative points, cleanly severing adjacent pastures.</li>
                 <li><strong>Strict CAR Boundary Resolution &amp; Clipping:</strong> Resolves property boundaries from the local CAR GeoPackage, local cache, or Google Earth Engine CAR assets (<code>CAR_GO</code>, <code>CAR_MS</code>, <code>CAR_MT</code>), plots the perimeter on top of the Sentinel-2 overlay, blocks out-of-bounds positive clicks, and strictly clips every predicted, saved, and regularized polygon to the CAR perimeter.</li>
-                <li><strong>Safe Shutdown (Finish &amp; Exit):</strong> <code>POST /api/shutdown</code> unloads model tensors, flushes CUDA VRAM, and terminates the local Uvicorn process cleanly directly from the browser header.</li>
+                <li><strong>Session Finish &amp; Optional Shutdown:</strong> Clicking <strong>Finish</strong> opens a summary modal that regularizes topology, exports GeoJSON, and calls <code>POST /api/session/reset</code> to clear the workspace and cached image embeddings while keeping the UI and model ready for the next property (with an optional <strong>Stop Server</strong> button calling <code>POST /api/shutdown</code>).</li>
             </ul>
 
             <figure>
                 <img src="images/fig_interactive_ui.png" alt="ParcelAnything Interactive Web UI" />
-                <figcaption>Interactive Mode workstation: positive/negative point prompts, real-time smoothed contours, CAR perimeter enforcement, watertight topology regularization, GeoJSON export, and Finish &amp; Exit control.</figcaption>
+                <figcaption>Interactive Mode workstation: positive/negative point prompts, real-time smoothed contours, CAR perimeter enforcement, watertight topology regularization, GeoJSON export, and Finish session control.</figcaption>
             </figure>
         </section>
 

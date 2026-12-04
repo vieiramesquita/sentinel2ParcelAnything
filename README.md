@@ -29,7 +29,7 @@ Developed by the **Image Processing and Geoprocessing Laboratory (LAPIG)** at th
 
 | Mode | Best For | How You Use It |
 | :--- | :--- | :--- |
-| **🖱️ Interactive Mode** (`interactive_hq_sam/`) | Auditing a farm, drawing or refining specific paddocks with visual feedback | Open in your browser, load a farm (Demo, CAR code, GPS, or KML/GPKG/Shapefile), click **`+`** to include or **`−`** to split/exclude, export **GeoJSON**, and click **Finish & Exit** when done. |
+| **🖱️ Interactive Mode** (`interactive_hq_sam/`) | Auditing a farm, drawing or refining specific paddocks with visual feedback | Open in your browser, load a farm (Demo, CAR code, GPS, or KML/GPKG/Shapefile), click **`+`** to include or **`−`** to split/exclude, and click **Finish** to regularize, export GeoJSON, and reset for the next farm (or optionally stop the server). |
 | **⚙️ Auto Mode** (`lapig_parcel_segmentation/`) | Mapping entire estates or large regional batches unattended | Run one command with a GeoPackage/Shapefile or GPS coordinate to export ready-to-use Shapefiles (all physical parcels + validated pastures). |
 
 ---
@@ -74,7 +74,7 @@ curl -L -o models/sam_vit_h_4b8939.pth https://dl.fbaipublicfiles.com/segment_an
 ```bash
 python3 interactive_hq_sam/run_interactive_app.py --port 8088
 ```
-Open **[http://localhost:8088/](http://localhost:8088/)** in your browser. When you're done, click **Finish & Exit** in the top-right bar to safely release GPU memory and stop the server.
+Open **[http://localhost:8088/](http://localhost:8088/)** in your browser. When you finish a property, click **Finish** in the top-right bar to regularize, download GeoJSON, and reset the workspace for the next farm — keeping the interface open (with an optional **Stop Server** action inside the modal).
 
 ### 4. Run Auto Mode (Batch CLI)
 ```bash

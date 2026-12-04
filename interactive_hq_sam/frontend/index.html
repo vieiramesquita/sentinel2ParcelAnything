@@ -12,7 +12,7 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
-    <link rel="stylesheet" href="style.css?v=20261203_3" />
+    <link rel="stylesheet" href="style.css?v=20261203_4" />
 </head>
 <body>
     <div id="app-container">
@@ -46,9 +46,9 @@
                     <i data-lucide="download"></i>
                     <span>Export GeoJSON</span>
                 </button>
-                <button id="btn-shutdown-app" class="btn-danger" title="Finish session, release GPU memory, and stop server">
-                    <i data-lucide="power"></i>
-                    <span>Finish &amp; Exit</span>
+                <button id="btn-finish-session" class="btn-finish" title="Finish current work, export & reset workspace (or optionally stop server)">
+                    <i data-lucide="check-circle-2"></i>
+                    <span>Finish</span>
                 </button>
             </div>
         </header>
@@ -284,14 +284,50 @@
                     </div>
                 </div>
 
+                <!-- Finish Session Modal (keeps UI open by default) -->
+                <div id="finish-modal" class="loading-modal" style="display:none;">
+                    <div class="spinner-box finish-box">
+                        <div class="shutdown-icon-ring">
+                            <i data-lucide="check-circle-2" style="width: 30px; height: 30px;"></i>
+                        </div>
+                        <h3>Finish Current Session</h3>
+                        <p id="finish-summary-text">Wrap up your current mapping work and reset the workspace for a new property.</p>
+
+                        <div id="finish-options-box" class="finish-options">
+                            <label class="finish-check">
+                                <input type="checkbox" id="chk-finish-regularize" checked />
+                                <span>Regularize watertight topology (0% overlap)</span>
+                            </label>
+                            <label class="finish-check">
+                                <input type="checkbox" id="chk-finish-export" checked />
+                                <span>Download final GeoJSON before clearing</span>
+                            </label>
+                        </div>
+
+                        <div class="finish-actions">
+                            <button id="btn-finish-reset" class="btn-primary w-100">
+                                <i data-lucide="rotate-ccw"></i>
+                                <span>Finish &amp; Reset Workspace</span>
+                            </button>
+                            <div class="finish-secondary-row">
+                                <button id="btn-finish-cancel" class="btn-secondary">Cancel</button>
+                                <button id="btn-stop-server" class="btn-danger" title="Stop backend server and free GPU VRAM">
+                                    <i data-lucide="power"></i>
+                                    <span>Stop Server</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- Shutdown Complete Overlay -->
                 <div id="shutdown-overlay" class="loading-modal" style="display:none;">
                     <div class="spinner-box shutdown-box">
                         <div class="shutdown-icon-ring">
                             <i data-lucide="power" style="width: 30px; height: 30px;"></i>
                         </div>
-                        <h3>Session Finished</h3>
-                        <p id="shutdown-desc">The ParcelAnything server has been stopped safely and GPU memory was released. You may now close this browser tab.</p>
+                        <h3>Server Stopped</h3>
+                        <p id="shutdown-desc">The ParcelAnything server has been stopped safely and GPU memory was released. You may close this browser tab or restart the server in your terminal.</p>
                     </div>
                 </div>
             </main>
@@ -300,6 +336,6 @@
 
     <!-- Leaflet JS -->
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    <script src="app.js?v=20261203_3"></script>
+    <script src="app.js?v=20261203_4"></script>
 </body>
 </html>

@@ -412,6 +412,19 @@ def export_geojson(regularize: bool = True):
         headers={"Content-Disposition": f"attachment; filename=parcels_hq_sam_{engine.active_roi_id or 'export'}.geojson"}
     )
 
+@app.post("/api/session/reset")
+def reset_session():
+    """Finishes the current property session and resets the workspace without stopping the server."""
+    engine.clear_session()
+    gc.collect()
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return {
+        "status": "reset",
+        "message": "Session finished and workspace reset. Ready for a new property."
+    }
+
+
 @app.post("/api/shutdown")
 def shutdown_server():
     """Releases GPU memory and gracefully terminates the interactive server process."""
