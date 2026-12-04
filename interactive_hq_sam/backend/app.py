@@ -60,6 +60,7 @@ class PointPrompt(BaseModel):
 class PredictRequest(BaseModel):
     points: List[PointPrompt]
     multimask: bool = False
+    exclude_paddock_id: Optional[str] = None
 
 class SavePaddockRequest(BaseModel):
     name: Optional[str] = None
@@ -324,11 +325,16 @@ def get_overlay_image():
 def predict_paddock(req: PredictRequest):
     try:
         points = [{"lon": p.lon, "lat": p.lat, "label": p.label} for p in req.points]
-        results = engine.predict_prompts(points, multimask=req.multimask)
+        results = engine.predict_prompts(
+            points,
+            multimask=req.multimask,
+            exclude_paddock_id=req.exclude_paddock_id
+        )
         return {
             "status": "success",
             "candidates": results,
             "best_mask": results[0] if results else None,
+            "reason": getattr(engine, "last_predict_reason", None),
             "points": points
         }
     except Exception as e:
@@ -374,7 +380,7 @@ def get_paddocks():
     }
 
 @app.post("/api/paddocks/regularize")
-def regularize_paddocks(straight_tol: float = 18.0):
+def regularize_paddocks(straight_tol: float = 21.0):
     try:
         res = engine.regularize_paddocks_topology(straight_tol=straight_tol)
         return res

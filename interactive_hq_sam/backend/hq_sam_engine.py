@@ -20,7 +20,7 @@ import numpy as np
 warnings.filterwarnings("ignore", message=".*Importing from timm\\.models\\..*is deprecated.*")
 warnings.filterwarnings("ignore", message=".*Overwriting tiny_vit_.*in registry.*")
 import rasterio
-from rasterio.features import shapes
+from rasterio.features import shapes, rasterize
 from rasterio.warp import transform_bounds, transform
 import shapely
 from shapely.geometry import shape, mapping, MultiPolygon, Polygon, Point, LineString, MultiLineString
@@ -85,6 +85,7 @@ class HQSamEngine:
         self.saved_paddocks = []  # List of dictionaries: {id, name, area_ha, score, geojson}
         self.current_prompt_points = []  # [[lon, lat, label], ...]
         self.last_candidate_masks = None
+        self.last_predict_reason = None
 
         # Real-time progress bar state
         self.progress = {
@@ -380,36 +381,20 @@ class HQSamEngine:
         return clipped if isinstance(clipped, Polygon) else Polygon()
 
     @staticmethod
-    def _smooth_and_rectify_polygon(poly_utm, straight_tol=14.0):
-        """
-        Real-time cadastral smoothing in projected meters (UTM):
-        1. Eliminates internal holes/enclaves.
-        2. Simplifies 10m Sentinel-2 pixel staircases into post-to-post straight fences.
-        3. Prunes near-collinear vertices along fence lines.
-        """
+    def _smooth_ring_polygon(poly_utm, straight_tol=17.0):
+        """Simplifies a single-ring UTM polygon with gentle post-to-post fence straightening."""
         if poly_utm is None or poly_utm.is_empty:
             return poly_utm
-        if isinstance(poly_utm, MultiPolygon):
-            poly_utm = max(poly_utm.geoms, key=lambda g: g.area)
-        if not isinstance(poly_utm, Polygon):
+        tol = max(4.0, straight_tol * 0.78)
+        simplified = poly_utm.simplify(tol, preserve_topology=True)
+        if simplified.is_empty or simplified.area <= 0 or not isinstance(simplified, Polygon):
             return poly_utm
 
-        clean = Polygon(poly_utm.exterior)
-        if not clean.is_valid:
-            clean = clean.buffer(0)
-            if isinstance(clean, MultiPolygon):
-                clean = max(clean.geoms, key=lambda g: g.area)
-            clean = Polygon(clean.exterior)
-
-        # Douglas-Peucker simplification calibrated for 10m Sentinel-2 pixels
-        tol = max(4.0, straight_tol * 0.75)
-        simplified = clean.simplify(tol, preserve_topology=True)
-        if simplified.is_empty or simplified.area <= 0:
-            return clean
-
-        # Prune near-collinear vertices along straight fence stretches
-        coords = list(simplified.exterior.coords)
-        if len(coords) > 5:
+        # Two light passes of near-collinear vertex pruning to make shared & fence edges slightly straighter
+        for pass_scale in (0.50, 0.42):
+            coords = list(simplified.exterior.coords)
+            if len(coords) <= 5:
+                break
             pruned = [coords[0]]
             for i in range(1, len(coords) - 1):
                 p_prev = np.array(pruned[-1][:2], dtype=float)
@@ -418,9 +403,8 @@ class HQSamEngine:
                 seg_vec = p_next - p_prev
                 seg_len = np.linalg.norm(seg_vec)
                 if seg_len > 1e-6:
-                    # Perpendicular distance from p_curr to chord (p_prev, p_next)
                     perp_dist = abs(np.cross(seg_vec, p_curr - p_prev)) / seg_len
-                    if perp_dist < (straight_tol * 0.45):
+                    if perp_dist < (straight_tol * pass_scale):
                         continue
                 pruned.append(coords[i])
             pruned.append(coords[0])
@@ -432,6 +416,110 @@ class HQSamEngine:
                     simplified = cand
 
         return simplified
+
+    @classmethod
+    def _smooth_and_rectify_polygon(cls, poly_utm, straight_tol=17.0, min_hole_area_m2=1500.0, keep_hole_pts=None):
+        """
+        Real-time cadastral smoothing in projected meters (UTM):
+        1. Preserves real internal islands/holes (e.g., native vegetation fragments >= min_hole_area_m2
+           or explicitly marked with a negative prompt point) while stripping micro-noise holes.
+        2. Simplifies 10m Sentinel-2 pixel staircases into slightly straighter post-to-post fences.
+        """
+        if poly_utm is None or poly_utm.is_empty:
+            return poly_utm
+        if isinstance(poly_utm, MultiPolygon):
+            poly_utm = max(poly_utm.geoms, key=lambda g: g.area)
+        if not isinstance(poly_utm, Polygon):
+            return poly_utm
+
+        if not poly_utm.is_valid:
+            poly_utm = poly_utm.buffer(0)
+            if isinstance(poly_utm, MultiPolygon):
+                poly_utm = max(poly_utm.geoms, key=lambda g: g.area)
+            if not isinstance(poly_utm, Polygon):
+                return poly_utm
+
+        ext_smooth = cls._smooth_ring_polygon(Polygon(poly_utm.exterior), straight_tol=straight_tol)
+
+        # Preserve and smooth meaningful internal islands (e.g., forest fragments / ponds)
+        kept_holes = []
+        keep_hole_pts = keep_hole_pts or []
+        for ring in poly_utm.interiors:
+            hole_poly = Polygon(ring)
+            if not hole_poly.is_valid:
+                hole_poly = hole_poly.buffer(0)
+            if not isinstance(hole_poly, Polygon) or hole_poly.is_empty:
+                continue
+            has_neg_pt = any(hole_poly.contains(pt) or hole_poly.touches(pt) for pt in keep_hole_pts)
+            if hole_poly.area >= min_hole_area_m2 or has_neg_pt:
+                smooth_hole = cls._smooth_ring_polygon(hole_poly, straight_tol=max(8.0, straight_tol * 0.65))
+                if isinstance(smooth_hole, Polygon) and smooth_hole.is_valid and smooth_hole.area > 100.0:
+                    kept_holes.append(smooth_hole)
+
+        if kept_holes:
+            result = ext_smooth.difference(unary_union(kept_holes))
+            if not result.is_valid:
+                result = result.buffer(0)
+            if isinstance(result, MultiPolygon):
+                result = max(result.geoms, key=lambda g: g.area)
+            if isinstance(result, Polygon) and not result.is_empty:
+                return result
+
+        return ext_smooth
+
+    def _segment_negative_island_utm(self, neg_point_dict, pos_points, src_trans, project_src_to_utm, utm_pos_pts, neg_pt_utm, saved_raster_mask=None):
+        """
+        Attempts to segment the actual object (e.g. native vegetation island or pond) under a negative click
+        using the already-computed GPU image embedding (~30ms), so it can be carved out cleanly instead of
+        slicing the whole parcel in half with a straight bisector.
+        """
+        try:
+            neg_coords = [[neg_point_dict['lon'], neg_point_dict['lat']]] + [[p['lon'], p['lat']] for p in pos_points]
+            neg_labels = [1] + [0] * len(pos_points)
+            n_masks, _, _ = self.sam.predict(
+                point_coords=neg_coords,
+                point_labels=neg_labels,
+                point_crs="EPSG:4326",
+                multimask_output=False,
+                return_results=True
+            )
+            if len(n_masks) == 0:
+                return None
+            nm = n_masks[0].astype(np.uint8)
+            if ndi is not None:
+                nm = ndi.median_filter(nm, size=3)
+            if saved_raster_mask is not None:
+                nm[saved_raster_mask == 1] = 0
+
+            cand_polys = []
+            for geom, val in shapes(nm, transform=src_trans):
+                if val == 1:
+                    s = shape(geom)
+                    if not s.is_valid:
+                        s = s.buffer(0)
+                    if s.is_valid and s.area > 0:
+                        s_utm = shp_transform(project_src_to_utm, s)
+                        if not s_utm.is_valid:
+                            s_utm = s_utm.buffer(0)
+                        if isinstance(s_utm, Polygon) and s_utm.area > 100.0:
+                            cand_polys.append(s_utm)
+
+            if not cand_polys:
+                return None
+
+            # Pick the polygon containing neg_pt_utm
+            containing = [p for p in cand_polys if p.contains(neg_pt_utm) or p.touches(neg_pt_utm)]
+            target = min(containing, key=lambda p: p.area) if containing else min(cand_polys, key=lambda p: p.distance(neg_pt_utm))
+
+            # Reject if this negative object swallows any positive point (homogeneous field -> use bisector fallback)
+            if any(target.contains(pt) for pt in utm_pos_pts):
+                return None
+            if not (target.contains(neg_pt_utm) or target.distance(neg_pt_utm) < 20.0):
+                return None
+
+            return self._smooth_ring_polygon(Polygon(target.exterior), straight_tol=12.0)
+        except Exception:
+            return None
 
     def _generate_overlay_png(self, tif_path, output_png_path):
         """Generates a normalized PNG (RGBA or RGB) for Leaflet map overlay."""
@@ -737,10 +825,14 @@ class HQSamEngine:
         self.set_progress(0, "Error locating CAR", f"CAR code {car_id} not found in local database or GEE CAR assets.", status="error")
         raise ValueError(f"CAR code '{car_id}' not found in local database or GEE CAR assets.")
 
-    def predict_prompts(self, points, multimask=False):
+    def predict_prompts(self, points, multimask=False, exclude_paddock_id=None):
         """
         Executes prompt-based inference with sampling points on Sentinel-2 imagery.
-        Generates an individual isolated feature per prompt without grouping other parcels.
+        - Blocks selecting areas already occupied by saved parcels (except exclude_paddock_id when editing).
+        - Guides HQ-SAM with implicit negative points from nearby saved parcels and masks saved areas at pixel level
+          so neighboring parcels or halo pixels around them are never aggregated.
+        - Preserves real internal islands (e.g., native vegetation fragments) and carves them cleanly before
+          falling back to perpendicular bisector cuts.
         """
         if self.sam is None or self.image_path is None:
             raise RuntimeError("No Sentinel-2 image loaded in HQ-SAM.")
@@ -748,15 +840,14 @@ class HQSamEngine:
         if not points:
             raise ValueError("No prompt points provided.")
 
-        point_coords = [[p['lon'], p['lat']] for p in points]
-        point_labels = [int(p.get('label', 1)) for p in points]
-
-        # Save current session points
+        self.last_predict_reason = None
         self.current_prompt_points = points
 
         with rasterio.open(self.image_path) as src:
             src_crs = src.crs
             src_trans = src.transform
+            src_height = src.height
+            src_width = src.width
 
         pos_points = [p for p in points if int(p.get('label', 1)) == 1]
         neg_points = [p for p in points if int(p.get('label', 1)) == 0]
@@ -768,22 +859,67 @@ class HQSamEngine:
         project_wgs_to_utm = pyproj.Transformer.from_crs("EPSG:4326", utm_crs, always_xy=True).transform
         project_utm_to_wgs = pyproj.Transformer.from_crs(utm_crs, "EPSG:4326", always_xy=True).transform
         project_src_to_utm = pyproj.Transformer.from_crs(src_crs, utm_crs, always_xy=True).transform
+        project_wgs_to_src = pyproj.Transformer.from_crs("EPSG:4326", src_crs, always_xy=True).transform
 
         utm_pos_pts = [Point(*project_wgs_to_utm(p['lon'], p['lat'])) for p in pos_points]
         utm_neg_pts = [Point(*project_wgs_to_utm(p['lon'], p['lat'])) for p in neg_points]
         target_pt_utm = utm_pos_pts[0] if utm_pos_pts else Point(*project_wgs_to_utm(ref_lon, ref_lat))
 
-        # Active CAR property boundary in UTM (strictly limits selection to property)
+        # 1. Active CAR property boundary in UTM (strictly limits selection to property)
         car_poly_wgs = self._get_car_polygon_wgs84()
         car_poly_utm = shp_transform(project_wgs_to_utm, car_poly_wgs) if car_poly_wgs is not None else None
         if car_poly_utm is not None and not car_poly_utm.is_valid:
             car_poly_utm = car_poly_utm.buffer(0)
 
         if car_poly_utm is not None and utm_pos_pts:
-            # Reject before SAM inference if all positive prompt points fall outside the CAR boundary
             if not any(car_poly_utm.buffer(15.0).contains(pt) for pt in utm_pos_pts):
                 self.last_candidate_masks = []
+                self.last_predict_reason = "outside_car"
                 return []
+
+        # 2. Prepare saved parcels (excluding the one currently being edited, if any)
+        saved_utm_geoms = []
+        saved_src_geoms = []
+        saved_rep_wgs_pts = []
+        if self.saved_paddocks:
+            for sp in self.saved_paddocks:
+                if exclude_paddock_id and sp.get('id') == exclude_paddock_id:
+                    continue
+                if sp.get('geojson'):
+                    try:
+                        g_wgs = shape(sp['geojson'])
+                        if not g_wgs.is_valid:
+                            g_wgs = g_wgs.buffer(0)
+                        if g_wgs.is_empty:
+                            continue
+                        g_utm = shp_transform(project_wgs_to_utm, g_wgs)
+                        if not g_utm.is_valid:
+                            g_utm = g_utm.buffer(0)
+                        if not g_utm.is_empty:
+                            saved_utm_geoms.append(g_utm)
+                            saved_src_geoms.append(shp_transform(project_wgs_to_src, g_wgs))
+                            rep_pt = g_wgs.representative_point()
+                            saved_rep_wgs_pts.append((rep_pt.x, rep_pt.y, g_utm.distance(target_pt_utm)))
+                    except Exception:
+                        pass
+
+        saved_utm_union = unary_union(saved_utm_geoms) if saved_utm_geoms else None
+
+        # Reject if positive prompt clicks fall inside an already confirmed parcel
+        if saved_utm_union is not None and utm_pos_pts:
+            free_pos_indices = [idx for idx, pt in enumerate(utm_pos_pts) if not saved_utm_union.contains(pt)]
+            if not free_pos_indices:
+                self.last_candidate_masks = []
+                self.last_predict_reason = "inside_saved_parcel"
+                return []
+            # If the most recently added positive point fell inside a saved parcel, reject it explicitly
+            if saved_utm_union.contains(utm_pos_pts[-1]) and int(points[-1].get('label', 1)) == 1:
+                self.last_candidate_masks = []
+                self.last_predict_reason = "inside_saved_parcel"
+                return []
+            pos_points = [pos_points[idx] for idx in free_pos_indices]
+            utm_pos_pts = [utm_pos_pts[idx] for idx in free_pos_indices]
+            target_pt_utm = utm_pos_pts[0]
 
         # Guard against points outside the loaded Sentinel-2 image bounds
         if self.image_bounds_wgs84:
@@ -791,13 +927,48 @@ class HQSamEngine:
             in_bounds_pts = [p for p in points if b[0] <= p['lon'] <= b[2] and b[1] <= p['lat'] <= b[3]]
             if not in_bounds_pts:
                 self.last_candidate_masks = []
+                self.last_predict_reason = "outside_image"
                 return []
+
+        # Build prompt payload + implicit negative prompts from nearby saved parcels (prevents neighbor leakage)
+        sam_coords = [[p['lon'], p['lat']] for p in pos_points] + [[p['lon'], p['lat']] for p in neg_points]
+        sam_labels = [1] * len(pos_points) + [0] * len(neg_points)
+        if saved_rep_wgs_pts:
+            nearby_saved = sorted([x for x in saved_rep_wgs_pts if x[2] <= 750.0], key=lambda x: x[2])[:6]
+            for sx, sy, _ in nearby_saved:
+                sam_coords.append([sx, sy])
+                sam_labels.append(0)
+
+        # Rasterize saved parcels in image grid so neighbor halo pixels can never bridge into new selection
+        saved_raster_mask = None
+        if saved_src_geoms:
+            try:
+                saved_raster_mask = rasterize(
+                    [(g, 1) for g in saved_src_geoms if g is not None and not g.is_empty],
+                    out_shape=(src_height, src_width),
+                    transform=src_trans,
+                    fill=0,
+                    dtype=np.uint8,
+                    all_touched=False
+                )
+            except Exception:
+                saved_raster_mask = None
+
+        # Precompute pixel indices of positive points for connected-component isolation
+        inv_trans = ~src_trans
+        pos_rc = []
+        for p in pos_points:
+            sx, sy = project_wgs_to_src(p['lon'], p['lat'])
+            col_f, row_f = inv_trans * (sx, sy)
+            r_idx = int(np.clip(round(row_f), 0, src_height - 1))
+            c_idx = int(np.clip(round(col_f), 0, src_width - 1))
+            pos_rc.append((r_idx, c_idx))
 
         # Execute SAM HQ prediction over Sentinel-2
         try:
             masks, scores, logits = self.sam.predict(
-                point_coords=point_coords,
-                point_labels=point_labels,
+                point_coords=sam_coords,
+                point_labels=sam_labels,
                 point_crs="EPSG:4326",
                 multimask_output=multimask,
                 return_results=True
@@ -805,22 +976,6 @@ class HQSamEngine:
         except IndexError:
             self.last_candidate_masks = []
             return []
-
-        # Prepare union of already saved parcels in UTM for real-time overlap prevention
-        saved_utm_union = None
-        if self.saved_paddocks:
-            saved_utm_geoms = []
-            for sp in self.saved_paddocks:
-                if sp.get('geojson'):
-                    try:
-                        g_wgs = shape(sp['geojson'])
-                        g_utm = shp_transform(project_wgs_to_utm, g_wgs)
-                        if g_utm.is_valid and not g_utm.is_empty:
-                            saved_utm_geoms.append(g_utm)
-                    except Exception:
-                        pass
-            if saved_utm_geoms:
-                saved_utm_union = unary_union(saved_utm_geoms)
 
         results = []
         for i in range(len(masks)):
@@ -833,6 +988,32 @@ class HQSamEngine:
                 mask_bin = ndi.median_filter(mask_bin, size=3)
                 if not np.any(mask_bin):
                     mask_bin = m.astype(np.uint8)
+
+            # Hard pixel-level exclusion of already saved parcels + connected-component isolation
+            # (eliminates halo/rim pixels clinging around neighboring confirmed parcels)
+            if saved_raster_mask is not None:
+                mask_bin = mask_bin.copy()
+                mask_bin[saved_raster_mask == 1] = 0
+                if not np.any(mask_bin):
+                    continue
+                if ndi is not None and pos_rc:
+                    labeled, num_comp = ndi.label(mask_bin)
+                    if num_comp > 1:
+                        keep_labels = set()
+                        for r_idx, c_idx in pos_rc:
+                            lbl = int(labeled[r_idx, c_idx])
+                            if lbl > 0:
+                                keep_labels.add(lbl)
+                            else:
+                                # Check small 3x3 neighborhood around click in case click was on mask boundary
+                                r0, r1 = max(0, r_idx - 2), min(src_height, r_idx + 3)
+                                c0, c1 = max(0, c_idx - 2), min(src_width, c_idx + 3)
+                                patch = labeled[r0:r1, c0:c1]
+                                nz = patch[patch > 0]
+                                if nz.size > 0:
+                                    keep_labels.add(int(nz[0]))
+                        if keep_labels:
+                            mask_bin = np.isin(labeled, list(keep_labels)).astype(np.uint8)
 
             # Vectorize binary mask and project to metric UTM
             polys_utm = []
@@ -870,7 +1051,6 @@ class HQSamEngine:
 
             selected_poly = best_poly or polys_utm[0]
 
-            # If MultiPolygon, select component with most positive points or closest
             if isinstance(selected_poly, MultiPolygon):
                 parts = list(selected_poly.geoms)
                 selected_poly = max(
@@ -881,15 +1061,45 @@ class HQSamEngine:
                     )
                 )
 
-            # 1. Real-Time Cadastral Smoothing & Post-to-Post Fence Rectification (in meters)
-            selected_poly = self._smooth_and_rectify_polygon(selected_poly, straight_tol=14.0)
+            # 1. Real-Time Cadastral Smoothing & Rectification (preserves internal islands/holes)
+            selected_poly = self._smooth_and_rectify_polygon(
+                selected_poly,
+                straight_tol=17.0,
+                min_hole_area_m2=1500.0,
+                keep_hole_pts=utm_neg_pts
+            )
 
-            # 2. Perpendicular Bisector Cut (Eq. 1 in scientific paper)
+            # 2. Negative Prompt Handling:
+            #    - If HQ-SAM already carved the island/neighbor (neg_pt not inside selected_poly), do nothing!
+            #    - If neg_pt is still inside selected_poly, first segment and carve out the negative object
+            #      (e.g., native vegetation island inside the paddock) using HQ-SAM.
+            #    - Only fall back to perpendicular bisector cut if the negative region has no separable boundary.
             if utm_neg_pts and utm_pos_pts:
-                for neg_pt in utm_neg_pts:
-                    if selected_poly.contains(neg_pt) or selected_poly.distance(neg_pt) < 15.0:
-                        closest_pos = min(utm_pos_pts, key=lambda pt: pt.distance(neg_pt))
-                        selected_poly = self._clip_polygon_by_bisector(selected_poly, closest_pos, neg_pt)
+                for neg_dict, neg_pt in zip(neg_points, utm_neg_pts):
+                    if not selected_poly.contains(neg_pt):
+                        continue
+                    neg_island = self._segment_negative_island_utm(
+                        neg_dict, pos_points, src_trans, project_src_to_utm,
+                        utm_pos_pts, neg_pt, saved_raster_mask=saved_raster_mask
+                    )
+                    if neg_island is not None and selected_poly.intersects(neg_island):
+                        carved = selected_poly.difference(neg_island)
+                        if not carved.is_valid:
+                            carved = carved.buffer(0)
+                        if isinstance(carved, MultiPolygon):
+                            carved = max(
+                                carved.geoms,
+                                key=lambda part: (
+                                    sum(1 for pt in utm_pos_pts if part.contains(pt) or part.touches(pt)),
+                                    part.area
+                                )
+                            )
+                        if isinstance(carved, Polygon) and not carved.is_empty and carved.area > 100.0:
+                            selected_poly = carved
+                            continue
+                    # Fallback for artificial split inside a visually homogeneous pasture
+                    closest_pos = min(utm_pos_pts, key=lambda pt: pt.distance(neg_pt))
+                    selected_poly = self._clip_polygon_by_bisector(selected_poly, closest_pos, neg_pt)
 
             # 3. Strict CAR Property Boundary Clipping (limits selection to property)
             if car_poly_utm is not None:
@@ -897,20 +1107,30 @@ class HQSamEngine:
                 if selected_poly.is_empty or selected_poly.area < 100.0:
                     continue
 
-            # 4. Real-Time Zero-Overlap Enforcement with Existing Parcels (0% Overlap)
+            # 4. Real-Time Zero-Overlap Enforcement with Existing Parcels (preserves internal islands!)
             if saved_utm_union is not None and selected_poly.intersects(saved_utm_union):
                 diff = selected_poly.difference(saved_utm_union)
-                if not diff.is_empty:
-                    if isinstance(diff, MultiPolygon):
-                        diff = max(
-                            diff.geoms,
-                            key=lambda part: (
-                                sum(1 for pt in utm_pos_pts if part.contains(pt) or part.touches(pt)),
-                                -part.distance(target_pt_utm)
-                            )
+                if not diff.is_valid:
+                    diff = diff.buffer(0)
+                if diff.is_empty:
+                    continue
+                if diff.geom_type == "GeometryCollection":
+                    polys = [g for g in diff.geoms if isinstance(g, (Polygon, MultiPolygon)) and g.area > 0]
+                    if not polys:
+                        continue
+                    diff = unary_union(polys)
+                if isinstance(diff, MultiPolygon):
+                    diff = max(
+                        diff.geoms,
+                        key=lambda part: (
+                            sum(1 for pt in utm_pos_pts if part.contains(pt) or part.touches(pt)),
+                            -part.distance(target_pt_utm)
                         )
-                    if isinstance(diff, Polygon) and diff.area > 0:
-                        selected_poly = Polygon(diff.exterior)
+                    )
+                if isinstance(diff, Polygon) and diff.area > 0:
+                    selected_poly = diff
+                else:
+                    continue
 
             if selected_poly.is_empty or selected_poly.area < 100.0:
                 continue
@@ -1016,13 +1236,23 @@ class HQSamEngine:
                 saved_union = unary_union(saved_geoms)
                 if poly_shp.intersects(saved_union):
                     diff = poly_shp.difference(saved_union)
-                    if not diff.is_empty:
-                        if isinstance(diff, MultiPolygon):
-                            diff = max(diff.geoms, key=lambda g: g.area)
-                        if isinstance(diff, Polygon) and diff.area > 0:
-                            poly_shp = Polygon(diff.exterior)
+                    if not diff.is_valid:
+                        diff = diff.buffer(0)
+                    if diff.is_empty:
+                        raise ValueError("Parcel overlaps completely with already confirmed parcels.")
+                    if diff.geom_type == "GeometryCollection":
+                        polys = [g for g in diff.geoms if isinstance(g, (Polygon, MultiPolygon)) and g.area > 0]
+                        if not polys:
+                            raise ValueError("Parcel overlaps completely with already confirmed parcels.")
+                        diff = unary_union(polys)
+                    if isinstance(diff, MultiPolygon):
+                        diff = max(diff.geoms, key=lambda g: g.area)
+                    if isinstance(diff, Polygon) and diff.area > 0:
+                        poly_shp = diff
+                    else:
+                        raise ValueError("Parcel overlaps completely with already confirmed parcels.")
 
-        poly_shp = poly_shp.simplify(0.00002, preserve_topology=True)
+        poly_shp = poly_shp.simplify(0.00001, preserve_topology=True)
         area_ha = self._calc_area_ha(poly_shp, is_wgs84=True)
 
         record = {
@@ -1065,19 +1295,29 @@ class HQSamEngine:
                         other_union = unary_union(other_geoms)
                         if poly_shp.intersects(other_union):
                             diff = poly_shp.difference(other_union)
-                            if not diff.is_empty:
-                                if isinstance(diff, MultiPolygon):
-                                    diff = max(diff.geoms, key=lambda g: g.area)
-                                if isinstance(diff, Polygon):
-                                    poly_shp = Polygon(diff.exterior)
+                            if not diff.is_valid:
+                                diff = diff.buffer(0)
+                            if diff.is_empty:
+                                raise ValueError("Updated parcel overlaps completely with already confirmed parcels.")
+                            if diff.geom_type == "GeometryCollection":
+                                polys = [g for g in diff.geoms if isinstance(g, (Polygon, MultiPolygon)) and g.area > 0]
+                                if not polys:
+                                    raise ValueError("Updated parcel overlaps completely with already confirmed parcels.")
+                                diff = unary_union(polys)
+                            if isinstance(diff, MultiPolygon):
+                                diff = max(diff.geoms, key=lambda g: g.area)
+                            if isinstance(diff, Polygon) and diff.area > 0:
+                                poly_shp = diff
+                            else:
+                                raise ValueError("Updated parcel overlaps completely with already confirmed parcels.")
 
-                    poly_shp = poly_shp.simplify(0.00002, preserve_topology=True)
+                    poly_shp = poly_shp.simplify(0.00001, preserve_topology=True)
                     p['geojson'] = mapping(poly_shp)
                     p['area_ha'] = self._calc_area_ha(poly_shp, is_wgs84=True)
                 return p
         raise ValueError(f"Parcel {paddock_id} not found.")
 
-    def regularize_paddocks_topology(self, straight_tol=18.0):
+    def regularize_paddocks_topology(self, straight_tol=21.0):
         """
         Reconstructs all session parcels into a Watertight Planar Graph.
         Rectifies shared fences via Hausdorff distance, eliminates gaps/slivers, and guarantees 0% mutual overlap.
@@ -1163,8 +1403,12 @@ class HQSamEngine:
                 u_poly = unary_union(cells)
                 if isinstance(u_poly, MultiPolygon):
                     u_poly = max(u_poly.geoms, key=lambda g: g.area)
+                if not u_poly.is_valid:
+                    u_poly = u_poly.buffer(0)
                 if isinstance(u_poly, Polygon):
-                    u_poly = Polygon(u_poly.exterior)
+                    # Keep meaningful internal islands (>= 1500 m²) while discarding micro-slivers
+                    kept_holes = [ring for ring in u_poly.interiors if Polygon(ring).area >= 1500.0]
+                    u_poly = Polygon(u_poly.exterior, kept_holes)
 
                 if car_poly_wgs is not None:
                     car_utm = gpd.GeoDataFrame([{'geometry': car_poly_wgs}], crs="EPSG:4326").to_crs(utm_crs).geometry.iloc[0]

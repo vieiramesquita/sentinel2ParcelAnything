@@ -671,7 +671,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const res = await fetch('/api/predict', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ points: payload, multimask: false })
+                body: JSON.stringify({
+                    points: payload,
+                    multimask: false,
+                    exclude_paddock_id: state.editingPaddockId || null
+                })
             });
 
             if (!res.ok) {
@@ -719,18 +723,45 @@ document.addEventListener('DOMContentLoaded', () => {
                     dom.dockStatusHint.innerText = `Predicted parcel: ${bestMask.area_ha} ha (${bestMask.confidence_score}%). Confirm to commit.`;
                 }
             } else {
-                if (state.candidateLayer) {
-                    map.removeLayer(state.candidateLayer);
-                    state.candidateLayer = null;
+                const reason = data.reason;
+                if ((reason === 'inside_saved_parcel' || reason === 'outside_car') && state.candidatePoints.length > 0) {
+                    const lastPt = state.candidatePoints[state.candidatePoints.length - 1];
+                    if (lastPt && lastPt.label === 1) {
+                        state.candidatePoints.pop();
+                        if (lastPt.marker) map.removeLayer(lastPt.marker);
+                        const remTotal = state.candidatePoints.length;
+                        const remPos = state.candidatePoints.filter(p => p.label === 1).length;
+                        const remNeg = state.candidatePoints.filter(p => p.label === 0).length;
+                        if (remTotal === 0) {
+                            dom.candidatePointsBadge.style.display = 'none';
+                            dom.btnUndoPoint.disabled = true;
+                            dom.btnClearPoints.disabled = true;
+                        } else {
+                            dom.candidatePointsBadge.innerText = `${remTotal} pt (${remPos}+ / ${remNeg}−)`;
+                        }
+                    }
                 }
-                state.candidateMask = null;
-                dom.candidateScoreBadge.style.display = 'none';
-                dom.candidateAreaBadge.style.display = 'none';
-                dom.dockStatusHint.innerText = state.activeRoi?.car_geojson
-                    ? 'Point outside CAR property boundary or no valid parcel detected. Click inside the CAR limit.'
-                    : 'No parcel detected for this prompt point combination. Adjust your clicks.';
-                dom.btnConfirmPaddock.disabled = true;
-                dom.btnConfirmPaddock.classList.remove('ready');
+
+                if (reason === 'inside_saved_parcel') {
+                    dom.dockStatusHint.innerText = 'Area already belongs to a confirmed parcel. Click on an unmapped pasture area.';
+                    if (!state.candidateMask) {
+                        dom.btnConfirmPaddock.disabled = true;
+                        dom.btnConfirmPaddock.classList.remove('ready');
+                    }
+                } else {
+                    if (state.candidateLayer) {
+                        map.removeLayer(state.candidateLayer);
+                        state.candidateLayer = null;
+                    }
+                    state.candidateMask = null;
+                    dom.candidateScoreBadge.style.display = 'none';
+                    dom.candidateAreaBadge.style.display = 'none';
+                    dom.dockStatusHint.innerText = (reason === 'outside_car' || state.activeRoi?.car_geojson)
+                        ? 'Point outside CAR property boundary or no valid parcel detected. Click inside the CAR limit.'
+                        : 'No parcel detected for this prompt point combination. Adjust your clicks.';
+                    dom.btnConfirmPaddock.disabled = true;
+                    dom.btnConfirmPaddock.classList.remove('ready');
+                }
             }
         } catch (err) {
             console.error("Failed to update prediction:", err);
