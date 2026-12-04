@@ -130,36 +130,39 @@ def classify_and_filter_pasture_parcels(gdf_parcels, pasture_mask_tif, min_pastu
     mean_ndvis = []
 
     src_s2 = rasterio.open(s2_ndvi_tif) if (s2_ndvi_tif and os.path.exists(s2_ndvi_tif)) else None
+    gdf_s2 = gdf_aligned.to_crs(src_s2.crs) if (src_s2 is not None and src_s2.crs != mb_crs) else gdf_aligned
 
-    with rasterio.open(pasture_mask_tif) as src_mb:
-        for idx, row in gdf_aligned.iterrows():
-            geom = [shapely.geometry.mapping(row.geometry)]
-            try:
-                # Zonal sampling in MapBiomas mask
-                mb_crop, _ = rasterio.mask.mask(src_mb, geom, crop=True, nodata=255)
-                mb_pixels = mb_crop[0]
-                valid = mb_pixels[mb_pixels != 255]
-                if len(valid) > 0:
-                    cov = float((valid == 1).sum()) / float(len(valid))
-                else:
-                    cov = 0.0
-            except Exception:
-                cov = 0.0
-            pasture_coverages.append(round(cov, 3))
-
-            # Sample median NDVI if S2 mosaic provided
-            if src_s2:
+    try:
+        with rasterio.open(pasture_mask_tif) as src_mb:
+            for idx, row in gdf_aligned.iterrows():
+                geom = [shapely.geometry.mapping(row.geometry)]
                 try:
-                    s2_crop, _ = rasterio.mask.mask(src_s2, geom, crop=True, nodata=0)
-                    ndvi_pixels = s2_crop[1] # Band 2 = NDVI_median
-                    valid_ndvi = ndvi_pixels[ndvi_pixels > 0]
-                    m_ndvi = float(valid_ndvi.mean()) if len(valid_ndvi) > 0 else 0.0
+                    # Zonal sampling in MapBiomas mask
+                    mb_crop, _ = rasterio.mask.mask(src_mb, geom, crop=True, nodata=255)
+                    mb_pixels = mb_crop[0]
+                    valid = mb_pixels[mb_pixels != 255]
+                    if len(valid) > 0:
+                        cov = float((valid == 1).sum()) / float(len(valid))
+                    else:
+                        cov = 0.0
                 except Exception:
-                    m_ndvi = 0.0
-                mean_ndvis.append(round(m_ndvi, 3))
+                    cov = 0.0
+                pasture_coverages.append(round(cov, 3))
 
-    if src_s2:
-        src_s2.close()
+                # Sample median NDVI if S2 mosaic provided
+                if src_s2:
+                    try:
+                        geom_s2 = [shapely.geometry.mapping(gdf_s2.geometry.loc[idx])]
+                        s2_crop, _ = rasterio.mask.mask(src_s2, geom_s2, crop=True, nodata=0)
+                        ndvi_pixels = s2_crop[1] # Band 2 = NDVI_median
+                        valid_ndvi = ndvi_pixels[ndvi_pixels > 0]
+                        m_ndvi = float(valid_ndvi.mean()) if len(valid_ndvi) > 0 else 0.0
+                    except Exception:
+                        m_ndvi = 0.0
+                    mean_ndvis.append(round(m_ndvi, 3))
+    finally:
+        if src_s2:
+            src_s2.close()
 
     gdf_aligned['pasture_cov'] = pasture_coverages
     if mean_ndvis:

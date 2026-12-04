@@ -116,15 +116,37 @@ def run_samgeo_segmentation(image_path, output_mask_path, model_type='auto', che
     t0 = time.time()
     sam = None
     try:
-        sam = SamGeo(
-            model_type=chosen_model,
-            checkpoint_dir=checkpoint_dir,
-            device='cuda' if gpu_info['available'] else 'cpu',
-            sam_kwargs=sam_kwargs
-        )
+        try:
+            sam = SamGeo(
+                model_type=chosen_model,
+                checkpoint_dir=checkpoint_dir,
+                device='cuda' if gpu_info['available'] else 'cpu',
+                sam_kwargs=sam_kwargs
+            )
 
-        print(f"Processing parcel segmentation on: {os.path.basename(image_path)}...")
-        sam.generate(image_path, output=output_mask_path, foreground=True, unique=True)
+            print(f"Processing parcel segmentation on: {os.path.basename(image_path)}...")
+            sam.generate(image_path, output=output_mask_path, foreground=True, unique=True)
+        except torch.cuda.OutOfMemoryError:
+            print("[VRAM Fallback] CUDA OOM detected — flushing VRAM and retrying with low-VRAM profile (points_per_batch=32, crop_n_layers=0)...")
+            if sam is not None:
+                for attr in ('mask_generator', 'predictor', 'sam'):
+                    if hasattr(sam, attr):
+                        try:
+                            delattr(sam, attr)
+                        except Exception:
+                            pass
+                del sam
+                sam = None
+            clear_gpu_memory(verbose=True)
+            low_vram_kwargs = dict(sam_kwargs, points_per_batch=32, points_per_side=64, crop_n_layers=0)
+            sam = SamGeo(
+                model_type=chosen_model,
+                checkpoint_dir=checkpoint_dir,
+                device='cuda',
+                sam_kwargs=low_vram_kwargs
+            )
+            sam.generate(image_path, output=output_mask_path, foreground=True, unique=True)
+
         elapsed = str(timedelta(seconds=int(time.time() - t0)))
         print(f"Segmentation completed successfully in {elapsed}!")
         print(f"Raster mask saved to: {output_mask_path}")

@@ -143,11 +143,30 @@ class HardwareBenchmarkMonitor:
         if not self.samples:
             return {
                 "total_duration_sec": total_sec,
+                "total_duration_str": str(timedelta(seconds=int(total_sec))),
                 "device_name": self.device_name,
+                "cpu_cores": self.cpu_cores,
+                "total_system_ram_gb": round(self.total_ram_gb, 2),
+                "total_vram_gb": round(self.total_vram_gb, 2),
                 "phases": self.phases,
-                "gpu": {"max_vram_alloc_gb": max_torch_alloc, "max_vram_res_gb": max_torch_res},
-                "cpu": {},
-                "ram": {}
+                "cpu": {
+                    "avg_pct": 0.0,
+                    "peak_pct": 0.0
+                },
+                "ram": {
+                    "avg_sys_ram_gb": 0.0,
+                    "peak_sys_ram_gb": 0.0,
+                    "peak_proc_ram_gb": 0.0
+                },
+                "gpu": {
+                    "has_cuda": self.has_cuda,
+                    "peak_vram_alloc_gb": round(max_torch_alloc, 2),
+                    "peak_vram_res_gb": round(max_torch_res, 2),
+                    "avg_vram_alloc_gb": round(max_torch_alloc, 2),
+                    "avg_gpu_util_pct": 0.0,
+                    "peak_gpu_util_pct": 0.0,
+                    "peak_temp_c": 0
+                }
             }
 
         # Aggregate sampled metrics

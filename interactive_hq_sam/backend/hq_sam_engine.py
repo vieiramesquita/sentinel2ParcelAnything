@@ -13,7 +13,12 @@ import json
 import glob
 import uuid
 import tempfile
+import warnings
 import numpy as np
+
+# Silence harmless upstream deprecation/registry warnings from segment_anything_hq + timm
+warnings.filterwarnings("ignore", message=".*Importing from timm\\.models\\..*is deprecated.*")
+warnings.filterwarnings("ignore", message=".*Overwriting tiny_vit_.*in registry.*")
 import rasterio
 from rasterio.features import shapes
 from rasterio.warp import transform_bounds, transform
@@ -993,6 +998,8 @@ class HQSamEngine:
         car_poly_wgs = self._get_car_polygon_wgs84()
         if car_poly_wgs is not None:
             poly_shp = self._clip_by_boundary(poly_shp, car_poly_wgs)
+            if poly_shp.is_empty:
+                raise ValueError("Parcel lies outside the active CAR property boundary.")
 
         # Rigorous mutual overlap prevention
         if prevent_overlap and self.saved_paddocks:
@@ -1049,6 +1056,8 @@ class HQSamEngine:
                     car_poly_wgs = self._get_car_polygon_wgs84()
                     if car_poly_wgs is not None:
                         poly_shp = self._clip_by_boundary(poly_shp, car_poly_wgs)
+                        if poly_shp.is_empty:
+                            raise ValueError("Updated parcel lies outside the active CAR property boundary.")
 
                     # Subtract other parcels (excluding itself)
                     other_geoms = [shape(sp['geojson']) for sp in self.saved_paddocks if sp['id'] != paddock_id and sp.get('geojson')]

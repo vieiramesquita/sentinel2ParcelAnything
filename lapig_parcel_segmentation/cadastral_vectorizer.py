@@ -19,24 +19,86 @@ from shapely.geometry import Polygon, MultiPolygon, LineString, MultiLineString
 from shapely.ops import unary_union, polygonize, linemerge
 import scipy.ndimage as ndi
 
+def _enforce_zero_overlaps(gdf):
+    """
+    Guarantees mathematically zero mutual overlap (0.000 m²) across all polygons,
+    preserving nested parcels (e.g., an island or internal paddock surrounded by a larger parcel)
+    by subtracting smaller valid parcels from any enclosing larger parcel.
+    """
+    if gdf is None or len(gdf) <= 1:
+        return gdf
+
+    gdf_sorted = gdf.copy()
+    gdf_sorted['_sort_area'] = gdf_sorted.geometry.area
+    gdf_sorted = gdf_sorted.sort_values('_sort_area', ascending=True).reset_index(drop=True)
+
+    accepted_geoms = []
+    accepted_union = None
+    keep_rows = []
+
+    for idx, row in gdf_sorted.iterrows():
+        geom = shapely.make_valid(row.geometry)
+        if geom is None or geom.is_empty:
+            continue
+        if accepted_union is not None and geom.intersects(accepted_union):
+            geom = geom.difference(accepted_union)
+            geom = shapely.make_valid(geom)
+        if geom.is_empty or geom.area <= 0:
+            continue
+        if geom.geom_type == 'GeometryCollection':
+            polys = [g for g in geom.geoms if g.geom_type in ('Polygon', 'MultiPolygon') and g.area > 0]
+            if not polys:
+                continue
+            geom = unary_union(polys)
+        if geom.geom_type == 'MultiPolygon':
+            parts = [p for p in geom.geoms if p.area > 0]
+            if not parts:
+                continue
+            geom = max(parts, key=lambda p: p.area)
+        if geom.geom_type != 'Polygon' or geom.area <= 0:
+            continue
+
+        new_row = row.copy()
+        new_row.geometry = geom
+        keep_rows.append(new_row)
+        accepted_geoms.append(geom)
+        accepted_union = unary_union(accepted_geoms)
+
+    if not keep_rows:
+        return gpd.GeoDataFrame(columns=[c for c in gdf.columns], geometry='geometry', crs=gdf.crs)
+
+    out = gpd.GeoDataFrame(keep_rows, crs=gdf.crs).drop(columns=['_sort_area'], errors='ignore').reset_index(drop=True)
+    return out
+
+
+def _strip_small_holes(geom, max_hole_area_m2):
+    """Removes internal holes smaller than max_hole_area_m2 while preserving larger valid enclaves."""
+    if geom.geom_type == 'Polygon':
+        kept_holes = [ring for ring in geom.interiors if Polygon(ring).area >= max_hole_area_m2]
+        return Polygon(geom.exterior, kept_holes)
+    if geom.geom_type == 'MultiPolygon':
+        return MultiPolygon([_strip_small_holes(p, max_hole_area_m2) for p in geom.geoms])
+    return geom
+
+
 def eliminate_small_polygons_and_enclaves(gdf, min_area_ha=2.0):
     """
-    Removes internal rings (islands/holes) and dissolves polygons smaller than min_area_ha
+    Removes small internal rings (islands/holes < min_area_ha) and dissolves polygons smaller than min_area_ha
     into the adjacent neighbor sharing the longest common boundary.
     """
-    cleaned_geoms = []
-    for geom in gdf.geometry:
-        if geom.geom_type == 'Polygon':
-            cleaned_geoms.append(Polygon(geom.exterior))
-        elif geom.geom_type == 'MultiPolygon':
-            cleaned_geoms.append(MultiPolygon([Polygon(p.exterior) for p in geom.geoms]))
-        else:
-            cleaned_geoms.append(geom)
+    if gdf is None or len(gdf) == 0:
+        return gpd.GeoDataFrame({'geometry': [], 'area_ha': []}, crs=gdf.crs if gdf is not None else None)
+
+    min_area_m2 = min_area_ha * 10000.0
+    cleaned_geoms = [_strip_small_holes(geom, min_area_m2) for geom in gdf.geometry]
 
     gdf_curr = gpd.GeoDataFrame({'geometry': cleaned_geoms}, crs=gdf.crs)
     gdf_curr = gdf_curr.explode(index_parts=False).reset_index(drop=True)
     gdf_curr['geometry'] = shapely.make_valid(gdf_curr['geometry'])
-    gdf_curr = gdf_curr[gdf_curr.geometry.type == 'Polygon'].copy()
+    gdf_curr = gdf_curr[gdf_curr.geometry.type == 'Polygon'].copy().reset_index(drop=True)
+    if len(gdf_curr) == 0:
+        gdf_curr['area_ha'] = []
+        return gdf_curr
     gdf_curr['area_ha'] = (gdf_curr.geometry.area / 10000.0).round(2)
 
     iteration = 0
@@ -66,10 +128,10 @@ def eliminate_small_polygons_and_enclaves(gdf, min_area_ha=2.0):
             merged_geom = unary_union([gdf_curr.geometry.iloc[best_neighbor_idx], small_poly])
             merged_geom = shapely.make_valid(merged_geom)
             if merged_geom.geom_type == 'Polygon':
-                merged_geom = Polygon(merged_geom.exterior)
+                merged_geom = _strip_small_holes(merged_geom, min_area_m2)
             elif merged_geom.geom_type == 'MultiPolygon':
                 parts = sorted(merged_geom.geoms, key=lambda p: p.area, reverse=True)
-                merged_geom = Polygon(parts[0].exterior)
+                merged_geom = _strip_small_holes(parts[0], min_area_m2)
 
             gdf_curr.at[best_neighbor_idx, 'geometry'] = merged_geom
             gdf_curr.at[best_neighbor_idx, 'area_ha'] = round(merged_geom.area / 10000.0, 2)
@@ -80,7 +142,7 @@ def eliminate_small_polygons_and_enclaves(gdf, min_area_ha=2.0):
         if iteration > 600:
             break
 
-    return gdf_curr
+    return _enforce_zero_overlaps(gdf_curr)
 
 def vectorize_and_straighten_parcels(sam_mask_tif, min_area_ha=2.0, straight_tol=22.0):
     """
@@ -99,17 +161,22 @@ def vectorize_and_straighten_parcels(sam_mask_tif, min_area_ha=2.0, straight_tol
     shapes = list(rasterio.features.shapes(clean_mask.astype(np.int32), mask=(clean_mask > 0), transform=transform))
     raw_polys = [shapely.geometry.shape(s) for s, v in shapes if shapely.geometry.shape(s).area >= 3000]
 
+    if not raw_polys:
+        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=crs)
+
     gdf_initial = gpd.GeoDataFrame({'geometry': raw_polys}, crs=crs)
     gdf_initial['area_ha'] = (gdf_initial.geometry.area / 10000.0).round(2)
 
     # 1. Initial homogenization (eliminate enclaves and micro-polygons)
     gdf_homog = eliminate_small_polygons_and_enclaves(gdf_initial, min_area_ha=min_area_ha)
+    if len(gdf_homog) == 0:
+        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=crs)
 
     # 2. Planar Graph topology construction
     boundaries = [p.boundary for p in gdf_homog.geometry]
     noded = shapely.node(unary_union(boundaries))
     merged = linemerge(noded)
-    lines = merged.geoms if isinstance(merged, MultiLineString) else [merged]
+    lines = list(merged.geoms) if isinstance(merged, MultiLineString) else ([merged] if not merged.is_empty else [])
 
     # 3. Fence line chord rectification
     straight_lines = []
@@ -125,6 +192,9 @@ def vectorize_and_straighten_parcels(sam_mask_tif, min_area_ha=2.0, straight_tol
         else:
             straight_lines.append(line.simplify(straight_tol * 0.75, preserve_topology=True))
 
+    if not straight_lines:
+        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=crs)
+
     # 4. Planar Reconstruction
     noded_straight = shapely.node(unary_union(straight_lines))
     reconstructed = list(polygonize(noded_straight))
@@ -134,13 +204,17 @@ def vectorize_and_straighten_parcels(sam_mask_tif, min_area_ha=2.0, straight_tol
     for p in reconstructed:
         if p.area >= (min_area_ha * 10000.0 * 0.4) and p.intersects(ref_union):
             if (p.intersection(ref_union).area / p.area) > 0.4:
-                closed_parcels.append(Polygon(p.exterior))
+                closed_parcels.append(p)
+
+    if not closed_parcels:
+        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=crs)
 
     gdf_rec = gpd.GeoDataFrame({'geometry': closed_parcels}, crs=crs)
     gdf_final = eliminate_small_polygons_and_enclaves(gdf_rec, min_area_ha=min_area_ha)
     gdf_final = gdf_final[gdf_final.geometry.area >= (min_area_ha * 10000.0)].reset_index(drop=True)
     gdf_final['geometry'] = shapely.make_valid(gdf_final['geometry'])
     gdf_final = gdf_final[gdf_final.geometry.type == 'Polygon'].reset_index(drop=True)
+    gdf_final = _enforce_zero_overlaps(gdf_final)
 
     gdf_final['area_ha'] = (gdf_final.geometry.area / 10000.0).round(2)
     gdf_final['vertices'] = [len(p.exterior.coords) - 1 for p in gdf_final.geometry]
@@ -162,11 +236,27 @@ def clip_parcels_by_car(gdf_parcels, car_geom_or_gdf, min_area_ha=1.0):
         # Raw Shapely geometry
         gdf_car = gpd.GeoDataFrame({'geometry': [car_geom_or_gdf]}, crs="EPSG:4674").to_crs(gdf_parcels.crs)
 
+    if gdf_parcels is None or len(gdf_parcels) == 0:
+        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'id'], geometry='geometry', crs=gdf_parcels.crs if gdf_parcels is not None else "EPSG:4326")
+
     gdf_clipped = gpd.clip(gdf_parcels, gdf_car)
+    if len(gdf_clipped) == 0:
+        print("CAR boundary clip complete: 0 parcels within property.")
+        return gpd.GeoDataFrame(columns=list(gdf_parcels.columns), geometry='geometry', crs=gdf_parcels.crs)
+
     gdf_clipped['geometry'] = shapely.make_valid(gdf_clipped['geometry'])
     gdf_clipped = gdf_clipped.explode(index_parts=False).reset_index(drop=True)
-    gdf_clipped = gdf_clipped[gdf_clipped.geometry.type == 'Polygon'].copy()
-    gdf_clipped['geometry'] = [Polygon(p.exterior) for p in gdf_clipped.geometry]
+    gdf_clipped = gdf_clipped[gdf_clipped.geometry.type == 'Polygon'].copy().reset_index(drop=True)
+    if len(gdf_clipped) == 0:
+        print("CAR boundary clip complete: 0 parcels within property.")
+        return gpd.GeoDataFrame(columns=list(gdf_parcels.columns), geometry='geometry', crs=gdf_parcels.crs)
+
+    gdf_clipped['geometry'] = [_strip_small_holes(p, min_area_ha * 10000.0) for p in gdf_clipped.geometry]
+    gdf_clipped = _enforce_zero_overlaps(gdf_clipped)
+
+    if len(gdf_clipped) == 0:
+        print("CAR boundary clip complete: 0 parcels within property.")
+        return gpd.GeoDataFrame(columns=list(gdf_parcels.columns), geometry='geometry', crs=gdf_parcels.crs)
 
     # Recompute metric area
     gdf_utm = gdf_clipped.to_crs(gdf_clipped.estimate_utm_crs())

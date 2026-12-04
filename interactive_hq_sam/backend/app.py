@@ -336,17 +336,20 @@ def predict_paddock(req: PredictRequest):
 
 @app.post("/api/paddock/save")
 def save_paddock(req: SavePaddockRequest):
-    rec = engine.save_paddock(req.dict())
-    return {
-        "status": "success",
-        "paddock": rec,
-        "total_paddocks": len(engine.saved_paddocks)
-    }
+    try:
+        rec = engine.save_paddock(req.model_dump())
+        return {
+            "status": "success",
+            "paddock": rec,
+            "total_paddocks": len(engine.saved_paddocks)
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 @app.put("/api/paddock/{paddock_id}")
 def update_paddock(paddock_id: str, req: UpdatePaddockRequest):
     try:
-        p = engine.update_paddock(paddock_id, req.dict())
+        p = engine.update_paddock(paddock_id, req.model_dump())
         return {"status": "success", "paddock": p}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
