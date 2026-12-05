@@ -397,13 +397,13 @@ class HQSamEngine:
                 break
             pruned = [coords[0]]
             for i in range(1, len(coords) - 1):
-                p_prev = np.array(pruned[-1][:2], dtype=float)
-                p_curr = np.array(coords[i][:2], dtype=float)
-                p_next = np.array(coords[i + 1][:2], dtype=float)
-                seg_vec = p_next - p_prev
-                seg_len = np.linalg.norm(seg_vec)
+                px0, py0 = float(pruned[-1][0]), float(pruned[-1][1])
+                px1, py1 = float(coords[i][0]), float(coords[i][1])
+                px2, py2 = float(coords[i + 1][0]), float(coords[i + 1][1])
+                dx, dy = px2 - px0, py2 - py0
+                seg_len = float(np.hypot(dx, dy))
                 if seg_len > 1e-6:
-                    perp_dist = abs(np.cross(seg_vec, p_curr - p_prev)) / seg_len
+                    perp_dist = abs(dx * (py1 - py0) - dy * (px1 - px0)) / seg_len
                     if perp_dist < (straight_tol * pass_scale):
                         continue
                 pruned.append(coords[i])

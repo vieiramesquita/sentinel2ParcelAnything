@@ -144,9 +144,43 @@ def eliminate_small_polygons_and_enclaves(gdf, min_area_ha=2.0):
 
     return _enforce_zero_overlaps(gdf_curr)
 
-def vectorize_and_straighten_parcels(sam_mask_tif, min_area_ha=2.0, straight_tol=22.0):
+def _prune_collinear_linestring(line, straight_tol=22.0):
     """
-    Executes vectorization and straight fence regularization over the SAMGeo raster mask.
+    Two-pass collinear vertex pruning on a LineString in metric UTM coordinates,
+    strictly preserving endpoints (planar graph nodes) to maintain watertight topology.
+    """
+    coords = list(line.coords)
+    if len(coords) <= 2:
+        return line
+    is_closed = (coords[0] == coords[-1])
+    min_len = 4 if is_closed else 2
+
+    for pass_scale in (0.48, 0.38):
+        if len(coords) <= min_len:
+            break
+        pruned = [coords[0]]
+        for i in range(1, len(coords) - 1):
+            px0, py0 = float(pruned[-1][0]), float(pruned[-1][1])
+            px1, py1 = float(coords[i][0]), float(coords[i][1])
+            px2, py2 = float(coords[i + 1][0]), float(coords[i + 1][1])
+            dx, dy = px2 - px0, py2 - py0
+            seg_len = float(np.hypot(dx, dy))
+            if seg_len > 1e-6:
+                perp_dist = abs(dx * (py1 - py0) - dy * (px1 - px0)) / seg_len
+                if perp_dist < (straight_tol * pass_scale):
+                    continue
+            pruned.append(coords[i])
+        pruned.append(coords[-1])
+        if len(pruned) >= min_len:
+            coords = pruned
+
+    return LineString(coords)
+
+
+def vectorize_and_straighten_parcels(sam_mask_tif, min_area_ha=2.0, straight_tol=22.0, min_hole_area_ha=0.25):
+    """
+    Executes vectorization and straight fence regularization over the SAMGeo raster mask
+    directly in true metric UTM coordinates with two-pass planar collinear pruning.
     """
     print(f"\nVectorizing and Straightening Fence Lines: {os.path.basename(sam_mask_tif)}...")
 
@@ -155,47 +189,58 @@ def vectorize_and_straighten_parcels(sam_mask_tif, min_area_ha=2.0, straight_tol
         transform = src_m.transform
         crs = src_m.crs
 
-    px_area = abs(transform[0] * transform[4])
     clean_mask = ndi.median_filter(mask, size=3)
 
     shapes = list(rasterio.features.shapes(clean_mask.astype(np.int32), mask=(clean_mask > 0), transform=transform))
-    raw_polys = [shapely.geometry.shape(s) for s, v in shapes if shapely.geometry.shape(s).area >= 3000]
+    raw_polys = [shapely.geometry.shape(s) for s, v in shapes if shapely.geometry.shape(s).area >= 2500]
 
     if not raw_polys:
         return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=crs)
 
-    gdf_initial = gpd.GeoDataFrame({'geometry': raw_polys}, crs=crs)
+    # Reproject to true metric UTM immediately so area and tolerance thresholds are exact in meters
+    gdf_raw = gpd.GeoDataFrame({'geometry': raw_polys}, crs=crs)
+    utm_crs = gdf_raw.estimate_utm_crs()
+    gdf_initial = gdf_raw.to_crs(utm_crs)
+    gdf_initial['geometry'] = shapely.make_valid(gdf_initial['geometry'])
+    gdf_initial = gdf_initial[gdf_initial.geometry.area >= 3000].reset_index(drop=True)
+    if len(gdf_initial) == 0:
+        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=utm_crs)
     gdf_initial['area_ha'] = (gdf_initial.geometry.area / 10000.0).round(2)
 
-    # 1. Initial homogenization (eliminate enclaves and micro-polygons)
+    min_hole_m2 = float(min_hole_area_ha) * 10000.0
+
+    # 1. Initial homogenization (eliminate micro-polygons and micro-holes in metric UTM)
     gdf_homog = eliminate_small_polygons_and_enclaves(gdf_initial, min_area_ha=min_area_ha)
     if len(gdf_homog) == 0:
-        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=crs)
+        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=utm_crs)
 
-    # 2. Planar Graph topology construction
+    # 2. Planar Graph topology construction (metric UTM)
     boundaries = [p.boundary for p in gdf_homog.geometry]
     noded = shapely.node(unary_union(boundaries))
     merged = linemerge(noded)
     lines = list(merged.geoms) if isinstance(merged, MultiLineString) else ([merged] if not merged.is_empty else [])
 
-    # 3. Fence line chord rectification
+    # 3. Shared-edge chord rectification + 2-pass collinear pruning (preserves planar graph nodes)
     straight_lines = []
     for line in lines:
         if line.length < 5.0:
             continue
         coords = np.array(line.coords)
-        chord = LineString([coords[0], coords[-1]])
-        h_dist = line.hausdorff_distance(chord)
-
-        if h_dist <= straight_tol:
-            straight_lines.append(chord)
-        else:
-            straight_lines.append(line.simplify(straight_tol * 0.75, preserve_topology=True))
+        is_closed = np.allclose(coords[0], coords[-1])
+        if not is_closed:
+            chord = LineString([coords[0], coords[-1]])
+            h_dist = line.hausdorff_distance(chord)
+            if h_dist <= straight_tol:
+                straight_lines.append(chord)
+                continue
+        simp = line.simplify(straight_tol * 0.75, preserve_topology=True)
+        simp = _prune_collinear_linestring(simp, straight_tol=straight_tol)
+        straight_lines.append(simp)
 
     if not straight_lines:
-        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=crs)
+        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=utm_crs)
 
-    # 4. Planar Reconstruction
+    # 4. Watertight Planar Reconstruction
     noded_straight = shapely.node(unary_union(straight_lines))
     reconstructed = list(polygonize(noded_straight))
 
@@ -204,12 +249,12 @@ def vectorize_and_straighten_parcels(sam_mask_tif, min_area_ha=2.0, straight_tol
     for p in reconstructed:
         if p.area >= (min_area_ha * 10000.0 * 0.4) and p.intersects(ref_union):
             if (p.intersection(ref_union).area / p.area) > 0.4:
-                closed_parcels.append(p)
+                closed_parcels.append(_strip_small_holes(p, min_hole_m2))
 
     if not closed_parcels:
-        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=crs)
+        return gpd.GeoDataFrame(columns=['geometry', 'area_ha', 'vertices', 'mrr_ratio', 'id'], geometry='geometry', crs=utm_crs)
 
-    gdf_rec = gpd.GeoDataFrame({'geometry': closed_parcels}, crs=crs)
+    gdf_rec = gpd.GeoDataFrame({'geometry': closed_parcels}, crs=utm_crs)
     gdf_final = eliminate_small_polygons_and_enclaves(gdf_rec, min_area_ha=min_area_ha)
     gdf_final = gdf_final[gdf_final.geometry.area >= (min_area_ha * 10000.0)].reset_index(drop=True)
     gdf_final['geometry'] = shapely.make_valid(gdf_final['geometry'])
